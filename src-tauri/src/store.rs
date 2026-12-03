@@ -1084,6 +1084,10 @@ pub fn copy_numbered_images(items: Vec<FiledImage>, dest_dir: String) -> Result<
     Ok(FiledImagesResult { moved, skipped, paths })
 }
 
+fn windows_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('/', "\\"))
+}
+
 #[tauri::command]
 pub fn reveal_in_folder(path: String) -> Result<(), String> {
     let file = PathBuf::from(&path);
@@ -1092,9 +1096,9 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let native = file.to_string_lossy().replace('/', "\\");
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("explorer")
-            .arg(format!("/select,{native}"))
+            .raw_arg(windows_select_arg(&file.to_string_lossy()))
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -1374,7 +1378,7 @@ pub fn session_new() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::folder_name;
+    use super::{folder_name, windows_select_arg};
 
     #[test]
     fn folder_name_keeps_group_title() {
@@ -1385,5 +1389,13 @@ mod tests {
     fn folder_name_strips_windows_reserved_chars() {
         assert_eq!(folder_name(r#"a/b:c*?"#), "a_b_c__");
         assert_eq!(folder_name("  ...  "), "分组");
+    }
+
+    #[test]
+    fn select_arg_keeps_spaces_inside_quotes() {
+        assert_eq!(
+            windows_select_arg(r"D:\图\Langbai NovelAI Studio\a.png"),
+            r#"/select,"D:\图\Langbai NovelAI Studio\a.png""#
+        );
     }
 }

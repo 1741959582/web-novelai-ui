@@ -20,7 +20,7 @@ export interface ApngItem {
   error: string;
 }
 
-export type ApngTab = "disguise" | "gif" | "restore" | "meta" | "mosaic" | "noise";
+export type ApngTab = "disguise" | "gif" | "webp" | "restore" | "meta" | "mosaic" | "noise";
 export type CoverMode = "default" | "custom";
 
 const MAX_QUEUE = 150;
@@ -63,14 +63,15 @@ export const useApngStore = defineStore("apng", () => {
   const mosaicBlock = ref(16);
   const pending = ref<SavedImage[]>([]);
   const pendingTick = ref(0);
+  const webpCover = ref<{ name: string; dataUrl: string } | null>(null);
 
-  async function addReal(dataUrl: string, name = "生成图") {
+  async function addReal(dataUrl: string, name = "生成图", options?: { keepTab?: boolean }) {
     if (items.value.length >= MAX_QUEUE) return false;
     const cleaned = await cleanUrl(dataUrl);
     const item = itemFrom(name, [cleaned], delayMs.value);
     items.value = [...items.value, item];
     selectedId.value = item.id;
-    tab.value = "disguise";
+    if (!options?.keepTab) tab.value = "disguise";
     return true;
   }
 
@@ -108,12 +109,14 @@ export const useApngStore = defineStore("apng", () => {
 
   async function importFiles(target: ApngTab, files: SavedImage[]) {
     if (!files.length) return 0;
-    if (target === "disguise") {
+    if (target === "disguise" || target === "webp") {
+      if (target === "webp") tab.value = "webp";
       let n = 0;
       for (const file of files) {
         const name = file.path.split(/[/\\]/).pop() || "真图";
-        if (await addReal(file.dataUrl, name)) n += 1;
+        if (await addReal(file.dataUrl, name, { keepTab: target === "webp" })) n += 1;
       }
+      if (target === "webp") tab.value = "webp";
       return n;
     }
     if (target === "gif") {
@@ -183,6 +186,7 @@ export const useApngStore = defineStore("apng", () => {
     fitFirst,
     mosaicBlock,
     pendingTick,
+    webpCover,
     addReal,
     addAnimation,
     setCover,

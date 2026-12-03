@@ -21,6 +21,8 @@ const query = ref("");
 const importType = ref<SavedPrecise["type"]>("character&style");
 const fileInput = ref<HTMLInputElement | null>(null);
 const status = ref("");
+const zoomUrl = ref("");
+const zoomName = ref("");
 
 const title = computed(() => (kind.value === "vibes" ? "Vibe 库" : "精准参考库"));
 
@@ -284,7 +286,46 @@ function onPaste(ev: ClipboardEvent) {
   }
 }
 
+function openZoom(url: string, name: string) {
+  if (!url) return;
+  zoomUrl.value = url;
+  zoomName.value = name;
+}
+
+function closeZoom() {
+  zoomUrl.value = "";
+  zoomName.value = "";
+}
+
+async function blobToPng(blob: Blob) {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+  if (!png) throw new Error("无法编码图片");
+  return png;
+}
+
+async function copyPreview(url: string) {
+  if (!url) return;
+  try {
+    const blob = await (await fetch(url)).blob();
+    const png = blob.type === "image/png" ? blob : await blobToPng(blob);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    status.value = "已复制图片";
+  } catch {
+    status.value = "复制图片失败";
+  }
+}
+
 function onPasteKey(ev: KeyboardEvent) {
+  if (ev.key === "Escape" && zoomUrl.value) {
+    closeZoom();
+    return;
+  }
   if (ev.repeat || ev.altKey || ev.shiftKey) return;
   if (!(ev.ctrlKey || ev.metaKey) || ev.key.toLowerCase() !== "v") return;
   if (editingText(ev.target)) return;
@@ -513,7 +554,9 @@ function addCategory() {
         </div>
         <div v-else class="grid">
           <article v-for="item in shown" :key="item.id">
-            <img :src="item.previewUrl" alt="" />
+            <button type="button" class="shot" title="点击放大，右键复制图片" @click="openZoom(item.previewUrl, item.name)" @contextmenu.prevent="copyPreview(item.previewUrl)">
+              <img :src="item.previewUrl" alt="" />
+            </button>
             <header>
               <input
                 v-if="editingId === item.id"
@@ -547,11 +590,15 @@ function addCategory() {
         </aside>
       </div>
     </section>
+    <div v-if="zoomUrl" class="zoom" @click.self="closeZoom">
+      <button type="button" class="zoom-close" @click="closeZoom">关闭</button>
+      <img :src="zoomUrl" :alt="zoomName" title="右键复制图片" @contextmenu.prevent="copyPreview(zoomUrl)" />
+    </div>
   </div>
 </template>
 
 <style scoped>
-.lib { height: 100%; display: grid; grid-template-columns: 240px 1fr; background: #12141f; color: #fff; }
+.lib { height: 100%; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 240px 1fr; background: #12141f; color: #fff; }
 aside { display: flex; flex-direction: column; gap: 2px; padding: 8px; border-right: 1px solid rgba(255,255,255,.08); background: #16182c; overflow: auto; }
 header { display: flex; align-items: center; gap: 8px; }
 aside > header { height: 40px; padding: 0 8px; }
@@ -563,7 +610,7 @@ aside > header { height: 40px; padding: 0 8px; }
 }
 .label-row button { width: 28px; justify-content: center; }
 aside > button.on { background: rgba(255,255,255,.08); }
-section { min-width: 0; display: flex; flex-direction: column; }
+section { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .bar { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px; border-bottom: 1px solid rgba(255,255,255,.08); }
 .search { flex: 1; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 8px; background: rgba(255,255,255,.06); color: rgba(255,255,255,.45); }
 .search input { flex: 1; height: 100%; border: 0; background: transparent; color: #fff; }
@@ -581,7 +628,19 @@ section { min-width: 0; display: flex; flex-direction: column; }
 .acts button, article button:not(.name) { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.04); color: #fff; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
 article { display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 12px; background: #1a1e38; border: 1px solid rgba(255,255,255,.08); }
-article img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: #10111c; }
+article button.shot {
+  height: auto; padding: 0; border: 0; background: transparent; cursor: zoom-in; border-radius: 8px;
+}
+article img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: #10111c; display: block; }
+.zoom {
+  position: fixed; inset: 0; z-index: 80; overflow: auto; background: rgba(8, 10, 20, 0.9);
+  display: flex; justify-content: center; align-items: flex-start; padding: 56px 24px;
+}
+.zoom img { max-width: min(92vw, 1200px); width: auto; height: auto; margin: auto; object-fit: contain; border-radius: 8px; }
+.zoom-close {
+  position: fixed; top: 16px; right: 16px; height: 34px; padding: 0 12px; border: 0; border-radius: 8px;
+  background: rgba(255,255,255,.12); color: #fff;
+}
 article header { justify-content: space-between; min-width: 0; }
 article header .name {
   flex: 1; min-width: 0; height: auto; padding: 0; border: 0; background: transparent; color: #fff;

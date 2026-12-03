@@ -100,6 +100,8 @@ pub fn run() {
             nai::augment_image,
             apng::apng_disguise,
             apng::apng_gif,
+            apng::apng_cover_webp,
+            apng::apng_open_dir,
             apng::apng_clean,
             apng::apng_strip,
             apng::apng_mosaic,

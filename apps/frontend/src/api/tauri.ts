@@ -653,6 +653,25 @@ export function copyImageFiles(paths: string[]) {
   return invoke<void>("copy_image_files", { paths });
 }
 
+export function apngCoverWebp(payload: { cover: string; real: string; delayMs?: number; quality?: number; padColor?: string; name?: string; outDir?: string }) {
+  return invoke<SavedImage>("apng_cover_webp", {
+    cover: payload.cover,
+    real: payload.real,
+    delayMs: payload.delayMs,
+    delay_ms: payload.delayMs,
+    quality: payload.quality,
+    padColor: payload.padColor,
+    pad_color: payload.padColor,
+    name: payload.name,
+    outDir: payload.outDir,
+    out_dir: payload.outDir,
+  });
+}
+
+export function apngOpenDir(dir: string) {
+  return invoke<void>("apng_open_dir", { dir });
+}
+
 export function apngGif(payload: { frames: string[]; delayMs?: number; padColor?: string; fitFirst?: boolean; serial?: string }) {
   return invoke<SavedImage>("apng_gif", {
     frames: payload.frames,

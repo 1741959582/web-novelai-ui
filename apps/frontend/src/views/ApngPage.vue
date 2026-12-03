@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
+  apngCoverWebp,
   apngDisguise,
   apngGif,
   apngGrain,
+  apngOpenDir,
   apngRestore,
   apngStrip,
   censorApply,
@@ -30,10 +32,17 @@ const app = useAppStore();
 const busy = ref(false);
 type QueueImage = SavedImage & { sourcePath?: string; sourceDataUrl?: string; id: string; censored?: boolean; block?: number; grained?: boolean };
 const extra = ref<QueueImage[]>([]);
+const webpDelay = ref(60000);
+const webpQuality = ref(100);
+const webpDir = ref(localStorage.getItem("nai-webp-out-dir") || "");
+const webpLog = ref("");
+const webpCancel = ref(false);
+const webpMenu = ref<{ x: number; y: number; item: ApngItem | null } | null>(null);
 const metaActive = ref(0);
 const metaPicked = ref<string[]>([]);
 const QUEUE_DB = "nai-apng-queue";
 const QUEUE_KEY = "session";
+const COVER_KEY = "webp-cover";
 const TAB_KEY = "nai-apng-tab";
 let queueReady = false;
 let queueTimer = 0;
@@ -90,6 +99,25 @@ function readQueue() {
   }));
 }
 
+function writeWebpCover(value: { name: string; dataUrl: string } | null) {
+  return openQueueDb().then((db) => new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("kv", "readwrite");
+    const kv = tx.objectStore("kv");
+    if (value?.dataUrl) kv.put(value, COVER_KEY);
+    else kv.delete(COVER_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  }));
+}
+
+function readWebpCover() {
+  return openQueueDb().then((db) => new Promise<{ name: string; dataUrl: string } | null>((resolve, reject) => {
+    const request = db.transaction("kv", "readonly").objectStore("kv").get(COVER_KEY);
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => reject(request.error);
+  }));
+}
+
 function queueSnapshot() {
   return {
     tab: store.tab,
@@ -125,8 +153,18 @@ function rememberQueue() {
   }, 0);
 }
 
-function isApngTab(tab: string | null | undefined): tab is "disguise" | "gif" | "restore" | "meta" | "mosaic" | "noise" {
-  return tab === "disguise" || tab === "gif" || tab === "restore" || tab === "meta" || tab === "mosaic" || tab === "noise";
+function isApngTab(tab: string | null | undefined): tab is "disguise" | "gif" | "webp" | "restore" | "meta" | "mosaic" | "noise" {
+  return tab === "disguise" || tab === "gif" || tab === "webp" || tab === "restore" || tab === "meta" || tab === "mosaic" || tab === "noise";
+}
+
+async function restoreWebpCover() {
+  if (store.webpCover?.dataUrl) return;
+  try {
+    const cover = await readWebpCover();
+    if (cover?.dataUrl) store.webpCover = cover;
+  } catch {
+    /* 封面缓存读不到时保持空 */
+  }
 }
 
 function isImageQueue(tab: string) {
@@ -134,6 +172,7 @@ function isImageQueue(tab: string) {
 }
 
 async function restoreQueue() {
+  const tabOnOpen = store.tab;
   let saved: { tab: string; active: number; picked: string[]; items: QueueImage[] } | null = null;
   try {
     saved = await readQueue();
@@ -141,6 +180,7 @@ async function restoreQueue() {
     saved = null;
   }
   queueReady = true;
+  const keepOpenedTab = () => store.tab !== tabOnOpen || tabOnOpen !== "disguise";
   if (saved?.items?.length && !extra.value.length) {
     extra.value = saved.items.map((item) => ({
       ...item,
@@ -149,12 +189,14 @@ async function restoreQueue() {
     }));
     metaActive.value = Math.min(saved.active || 0, extra.value.length - 1);
     metaPicked.value = (saved.picked || []).filter((id) => extra.value.some((item) => item.id === id));
-    if (isApngTab(saved.tab)) store.tab = saved.tab;
+    if (!keepOpenedTab() && isApngTab(saved.tab)) store.tab = saved.tab;
+    await restoreWebpCover();
     app.status = `已恢复上次的 ${extra.value.length} 张，点清空才会丢掉`;
     return;
   }
   const savedTab = localStorage.getItem(TAB_KEY);
-  if (isApngTab(savedTab)) store.tab = savedTab;
+  if (!keepOpenedTab() && isApngTab(savedTab)) store.tab = savedTab;
+  await restoreWebpCover();
 }
 
 function clearExtra() {
@@ -387,6 +429,7 @@ watch(
 
 const tabs = [
   { id: "disguise", label: "APNG伪装" },
+  { id: "webp", label: "双帧WebP" },
   { id: "gif", label: "合成GIF" },
   { id: "restore", label: "还原真图" },
   { id: "meta", label: "清除元数据" },
@@ -418,6 +461,18 @@ watch([grainAmount, grainSize, grainColor], () => {
 });
 
 const selected = computed(() => store.items.find((item) => item.id === store.selectedId) || store.items[0] || null);
+const stealthOn = computed(() => app.settings.stealthMode);
+const shown = ref<Record<string, boolean>>({});
+watch(stealthOn, (on) => {
+  if (on) shown.value = {};
+});
+function reveal(key: string) {
+  if (!stealthOn.value || shown.value[key]) return;
+  shown.value = { ...shown.value, [key]: true };
+}
+function visible(key: string) {
+  return !stealthOn.value || !!shown.value[key];
+}
 const previewFile = computed(() => {
   if (!extra.value.length) return null;
   if (isImageQueue(store.tab)) {
@@ -744,6 +799,7 @@ async function onPaste(ev: ClipboardEvent) {
   if (!files.length) return;
   ev.preventDefault();
   if (store.tab === "disguise") await fromFiles(asFileList(files), "reals");
+  else if (store.tab === "webp") await addWebpReals(files);
   else if (store.tab === "gif") await fromFiles(asFileList(files), "gif");
   else if (store.tab === "restore") await fromFiles(asFileList(files), "restore");
   else if (store.tab === "meta") await fromFiles(asFileList(files), "meta");
@@ -836,7 +892,13 @@ function onCopyShortcut(ev: ClipboardEvent) {
   if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
     return;
   }
-  if (store.tab !== "disguise" || !selected.value) return;
+  if (store.tab !== "disguise" && store.tab !== "webp") return;
+  if (store.tab === "webp") {
+    ev.preventDefault();
+    void copyWebpComposite();
+    return;
+  }
+  if (!selected.value) return;
   ev.preventDefault();
   void copyCurrent();
 }
@@ -1009,9 +1071,217 @@ function onMetaPointerUp(ev: PointerEvent) {
   metaMoved = false;
 }
 
+function webpName(raw: string) {
+  const name = raw.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "").trim();
+  return name || "真图";
+}
+
+async function setWebpCover(dataUrl: string, name: string) {
+  const cover = { name: webpName(name), dataUrl: await cleanPreview(dataUrl) };
+  store.webpCover = cover;
+  await writeWebpCover(cover);
+  app.status = "封面已记住，离开页面也不会丢";
+}
+
+function clearWebpCover() {
+  store.webpCover = null;
+  void writeWebpCover(null);
+}
+
+async function addWebpCover(file: File) {
+  await setWebpCover(await readFile(file), file.name);
+}
+
+function onWebpCoverFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (file) void addWebpCover(file);
+}
+
+function onWebpRealFiles(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const files = [...(input.files || [])];
+  input.value = "";
+  void addWebpReals(files);
+}
+
+function onWebpCoverDrop(ev: DragEvent) {
+  const file = ev.dataTransfer?.files?.[0];
+  if (file) void addWebpCover(file);
+}
+
+async function copyWebpComposite(item: ApngItem | null = selected.value) {
+  const cover = store.webpCover?.dataUrl;
+  if (!cover) {
+    app.status = "先选一张封面";
+    return;
+  }
+  if (!item) {
+    app.status = "先把真图放进队列";
+    return;
+  }
+  app.status = "正在合成 WebP…";
+  try {
+    const saved = await run(() =>
+      apngCoverWebp({
+        cover,
+        real: item.frames[0] || item.dataUrl,
+        delayMs: Math.min(600000, Math.max(20, Math.round(webpDelay.value) || 60000)),
+        quality: Math.min(100, Math.max(1, Math.round(webpQuality.value) || 100)),
+        padColor: store.padColor,
+        name: item.name,
+      }),
+    );
+    await copyImageFiles([saved.path]);
+    app.status = "已复制合成 WebP，缩略图是封面，点开才是真图。到聊天窗口 Ctrl+V 粘贴";
+  } catch (error) {
+    app.status = error instanceof Error ? error.message : String(error || "合成或复制失败");
+  }
+}
+
+let webpMenuOpenedAt = 0;
+
+function openWebpMenu(ev: MouseEvent, item?: ApngItem) {
+  ev.preventDefault();
+  webpMenuOpenedAt = Date.now();
+  if (item) store.selectedId = item.id;
+  webpMenu.value = {
+    x: Math.max(8, Math.min(ev.clientX, window.innerWidth - 168)),
+    y: Math.max(8, Math.min(ev.clientY, window.innerHeight - 56)),
+    item: item || selected.value,
+  };
+}
+
+function closeWebpMenu() {
+  webpMenu.value = null;
+}
+
+function copyFromWebpMenu() {
+  const item = webpMenu.value?.item ?? selected.value;
+  webpMenu.value = null;
+  void copyWebpComposite(item);
+}
+
+function onWebpMenuAway(ev: Event) {
+  if (Date.now() - webpMenuOpenedAt < 300) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest(".webp-ctx")) return;
+  webpMenu.value = null;
+}
+
+function onWebpMenuKey(ev: KeyboardEvent) {
+  if (ev.key === "Escape") webpMenu.value = null;
+}
+
+function onWebpDrop(ev: DragEvent) {
+  void addWebpReals([...(ev.dataTransfer?.files || [])]);
+}
+
+async function addWebpFromFolder() {
+  const files = byFileName(await pickImageFolder());
+  if (!files.length) return;
+  let added = 0;
+  for (const file of files) {
+    if (await store.addReal(file.dataUrl, webpName(file.path), { keepTab: true })) added += 1;
+  }
+  store.tab = "webp";
+  app.status = added ? `真图 ${store.items.length} 张，伪装队列里也有` : "没有加进去，队列可能已满";
+}
+
+async function addWebpReals(files: File[]) {
+  let added = 0;
+  for (const file of files) {
+    if (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)) continue;
+    if (await store.addReal(await readFile(file), file.name, { keepTab: true })) added += 1;
+  }
+  store.tab = "webp";
+  if (added) app.status = `真图 ${store.items.length} 张，伪装队列里也有`;
+}
+
+async function chooseWebpDir() {
+  const picked = await pickOutputDir();
+  if (!picked) return "";
+  webpDir.value = picked;
+  localStorage.setItem("nai-webp-out-dir", picked);
+  return picked;
+}
+
+async function runWebpBatch() {
+  const cover = store.webpCover?.dataUrl;
+  if (!cover) {
+    app.status = "先选一张封面";
+    return;
+  }
+  if (!store.items.length) {
+    app.status = "先加入真图";
+    return;
+  }
+  const dir = webpDir.value || (await chooseWebpDir());
+  if (!dir) {
+    app.status = "先选择输出目录";
+    return;
+  }
+  webpCancel.value = false;
+  busy.value = true;
+  const lines: string[] = [];
+  let ok = 0;
+  let failed = 0;
+  const started = Date.now();
+  let last: SavedImage | null = null;
+  try {
+    for (const real of store.items) {
+      if (webpCancel.value) break;
+      const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      try {
+        const saved = await apngCoverWebp({
+          cover,
+          real: real.dataUrl,
+          delayMs: Math.min(600000, Math.max(20, Math.round(webpDelay.value) || 60000)),
+          quality: Math.min(100, Math.max(1, Math.round(webpQuality.value) || 100)),
+          padColor: store.padColor,
+          name: real.name,
+          outDir: dir,
+        });
+        ok += 1;
+        last = saved;
+        lines.push(`${stamp}  ✓  ${real.name}.webp`);
+      } catch (error) {
+        failed += 1;
+        lines.push(`${stamp}  ✕  ${real.name}  ${error instanceof Error ? error.message : String(error)}`);
+      }
+      webpLog.value = lines.join("\n");
+    }
+    const seconds = ((Date.now() - started) / 1000).toFixed(1);
+    const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    lines.push(`${stamp}  结果：成功 ${ok} 张，失败 ${failed} 张，用时 ${seconds} 秒。输出目录：${dir}`);
+    if (last) {
+      try {
+        const restored = await apngRestore(last.dataUrl);
+        lines.push(`${stamp}  还原真图：拆出 ${restored.length} 张，第一张在 ${restored[0]?.path || "未知位置"}`);
+        app.status = `双帧 WebP 完成 ${ok} 张。还原真图已拆出封面后面的真图。`;
+      } catch (error) {
+        lines.push(`${stamp}  还原真图失败：${error instanceof Error ? error.message : String(error)}`);
+        app.status = `双帧 WebP 完成 ${ok} 张，但这张没能还原出真图`;
+      }
+    } else {
+      app.status = failed ? "双帧 WebP 没有成功的文件" : "已停止";
+    }
+    webpLog.value = lines.join("\n");
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function applyPending() {
   const batch = store.takePending();
   if (!batch.length) return;
+  if (store.tab === "webp") {
+    for (const file of batch) await store.addReal(file.dataUrl, webpName(file.path), { keepTab: true });
+    store.tab = "webp";
+    app.status = `真图 ${store.items.length} 张，伪装队列里也有`;
+    return;
+  }
   if (store.tab === "restore") {
     extra.value = batch.map((file) => withId(file));
     return;
@@ -1738,7 +2008,9 @@ onMounted(() => {
   window.addEventListener("pagehide", flushQueue);
   window.addEventListener("paste", onPaste);
   window.addEventListener("copy", onCopyShortcut);
+  window.addEventListener("pointerdown", onWebpMenuAway);
   window.addEventListener("keydown", onReviewKey);
+  window.addEventListener("keydown", onWebpMenuKey);
   window.addEventListener("resize", fitReviewCanvas);
   timer = window.setInterval(() => {
     const item = selected.value;
@@ -1754,7 +2026,9 @@ onUnmounted(() => {
   window.removeEventListener("pagehide", flushQueue);
   window.removeEventListener("paste", onPaste);
   window.removeEventListener("copy", onCopyShortcut);
+  window.removeEventListener("pointerdown", onWebpMenuAway);
   window.removeEventListener("keydown", onReviewKey);
+  window.removeEventListener("keydown", onWebpMenuKey);
   window.removeEventListener("resize", fitReviewCanvas);
   window.clearInterval(timer);
 });
@@ -1763,7 +2037,7 @@ onUnmounted(() => {
 <template>
   <div class="page">
     <div class="tabs">
-      <button v-for="item in tabs" :key="item.id" type="button" :class="{ on: store.tab === item.id }" @click="store.tab = item.id">{{ item.label }}</button>
+      <button v-for="item in tabs" :key="item.id" type="button" :class="{ on: store.tab === item.id }" @click="store.tab = item.id; localStorage.setItem(TAB_KEY, item.id)">{{ item.label }}</button>
     </div>
 
     <template v-if="store.tab === 'disguise'">
@@ -1794,15 +2068,17 @@ onUnmounted(() => {
       <div class="stage">
         <article class="pane">
           <b>对方视角 · 不点开时</b>
-          <div class="view" @contextmenu="onCopyApng">
-            <img v-if="coverPreview" :src="coverPreview" alt="" draggable="false" @dragstart.prevent />
+          <div class="view" @click="reveal('apng-cover')" @contextmenu="onCopyApng">
+            <img v-if="coverPreview && visible('apng-cover')" :src="coverPreview" alt="" draggable="false" @dragstart.prevent />
+            <p v-else-if="stealthOn && coverPreview">显示</p>
             <p v-else>队列里选一张真图后，这里显示聊天缩略图。右键或「复制图片」会复制伪装 APNG 文件。</p>
           </div>
         </article>
         <article class="pane">
           <b>点开效果 · {{ selected && selected.frames.length > 1 ? `${selected.frames.length} 帧` : "真图" }}</b>
-          <div class="view" @contextmenu="onCopyApng">
-            <img v-if="realPreview" :src="realPreview" alt="" draggable="false" @dragstart.prevent />
+          <div class="view" @click="reveal('apng-real')" @contextmenu="onCopyApng">
+            <img v-if="realPreview && visible('apng-real')" :src="realPreview" alt="" draggable="false" @dragstart.prevent />
+            <p v-else-if="stealthOn && realPreview">显示</p>
             <p v-else>Ctrl+V 或从生成页丢进来。进来就会清掉提示词和隐写</p>
               </div>
         </article>
@@ -1825,13 +2101,80 @@ onUnmounted(() => {
           type="button"
           class="shot"
           :class="[item.status, { on: selected?.id === item.id }]"
-          @click="store.selectedId = item.id"
+          @click="reveal('shot:' + item.id); store.selectedId = item.id"
         >
-          <img :src="item.dataUrl" alt="" />
+          <img v-if="visible('shot:' + item.id)" :src="item.dataUrl" alt="" />
+          <span v-else class="hold">显示</span>
           <i>{{ i + 1 }}{{ item.frames.length > 1 ? ` · ${item.frames.length}帧` : "" }}</i>
         </button>
         <p v-if="!store.items.length" class="empty">还没有真图</p>
       </div>
+    </template>
+
+    <template v-else-if="store.tab === 'webp'">
+      <div class="toolbar">
+        <label class="file">选择封面<input type="file" accept="image/*" @change="onWebpCoverFile($event)" /></label>
+        <button type="button" :disabled="!store.webpCover" @click="clearWebpCover">清除封面</button>
+        <label class="file">添加真图<input type="file" accept="image/*" multiple @change="onWebpRealFiles($event)" /></label>
+        <button type="button" @click="addWebpFromFolder">选文件夹</button>
+        <span class="spacer" />
+        <button type="button" class="primary" :disabled="busy" @click="runWebpBatch">开始批量生成</button>
+        <button type="button" :disabled="!busy" @click="webpCancel = true">停止</button>
+      </div>
+      <div class="stage webp-stage">
+        <article class="pane">
+          <b>封面 · 不点开时{{ store.webpCover ? ` · ${store.webpCover.name}` : "" }}</b>
+          <div class="view" @click="reveal('webp-cover')" @dragover.prevent @drop.prevent="onWebpCoverDrop" @contextmenu="openWebpMenu($event)">
+            <img v-if="store.webpCover && visible('webp-cover')" :src="store.webpCover.dataUrl" alt="" draggable="false" @dragstart.prevent />
+            <p v-else-if="stealthOn && store.webpCover">显示</p>
+            <p v-else>拖一张封面到这里。选好后会记住。右键弹出菜单再复制</p>
+          </div>
+        </article>
+        <article class="pane">
+          <b>真图 · {{ selected ? selected.name : "点开后" }} · {{ store.items.length }} 张</b>
+          <div class="view" @click="reveal('webp-real')" @dragover.prevent @drop.prevent="onWebpDrop" @contextmenu="openWebpMenu($event)">
+            <img v-if="selected && visible('webp-real')" :src="selected.dataUrl" alt="" draggable="false" @dragstart.prevent />
+            <p v-else-if="stealthOn && selected">显示</p>
+            <p v-else>Ctrl+V 粘贴真图。右键弹出菜单，选复制图片</p>
+          </div>
+        </article>
+      </div>
+      <div class="queue-bar">
+        <span>队列 {{ store.items.length }}/150</span>
+        <button type="button" :disabled="!selected" @click="selected && store.moveItem(selected.id, -1)">上移</button>
+        <button type="button" :disabled="!selected" @click="selected && store.moveItem(selected.id, 1)">下移</button>
+        <button type="button" :disabled="!selected" @click="selected && store.removeItem(selected.id)">删除</button>
+        <button type="button" :disabled="!store.items.length" @click="store.clearItems()">清空</button>
+        <button type="button" class="primary" :disabled="!store.webpCover || !selected" @click="copyWebpComposite()">复制图片</button>
+      </div>
+      <div class="queue">
+        <div
+          v-for="(item, index) in store.items"
+          :key="item.id"
+          class="shot"
+          role="button"
+          tabindex="0"
+          :class="{ on: selected?.id === item.id }"
+          :title="item.name"
+          @click="reveal('shot:' + item.id); store.selectedId = item.id"
+          @contextmenu="openWebpMenu($event, item)"
+        >
+          <img v-if="visible('shot:' + item.id)" :src="item.dataUrl" alt="" draggable="false" @dragstart.prevent />
+          <span v-else class="hold">显示</span>
+          <i>{{ String(index + 1).padStart(2, "0") }}</i>
+        </div>
+        <p v-if="!store.items.length" class="empty">Ctrl+V 粘贴真图。右键缩略图会弹出菜单，再选复制图片。</p>
+      </div>
+      <div class="toolbar">
+        <span>封面按真图留边</span>
+        <label>画质 {{ webpQuality }}<input v-model.number="webpQuality" type="range" min="1" max="100" step="1" /></label>
+        <label>停留<input v-model.number="webpDelay" type="number" min="20" max="600000" step="1000" /> ms</label>
+        <label class="color">留边<input v-model="store.padColor" type="color" /></label>
+        <input v-model="webpDir" class="grow webp-dir" placeholder="输出目录" @change="localStorage.setItem('nai-webp-out-dir', webpDir)" />
+        <button type="button" @click="chooseWebpDir">浏览</button>
+        <button type="button" :disabled="!webpDir" @click="apngOpenDir(webpDir)">打开目录</button>
+      </div>
+      <pre class="webp-log">{{ webpLog || "每张真图各出一张 WebP。缩略图是封面，点开是真图。画质 100 为无损，完成后会还原最后一张核对。" }}</pre>
     </template>
 
     <template v-else-if="store.tab === 'gif'">
@@ -2041,9 +2384,57 @@ onUnmounted(() => {
       :style="{ left: `${brushCursor.x}px`, top: `${brushCursor.y}px`, width: `${brushCursor.d}px`, height: `${brushCursor.d}px` }"
     />
   </div>
+  <Teleport to="body">
+    <div
+      v-if="webpMenu"
+      class="webp-ctx"
+      :style="{ left: `${webpMenu.x}px`, top: `${webpMenu.y}px` }"
+      @pointerdown.stop
+      @contextmenu.prevent
+    >
+      <button type="button" @click="copyFromWebpMenu">复制图片</button>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
+.webp-stage { grid-template-columns: minmax(220px, 340px) minmax(0, 1fr); }
+.webp-ctx {
+  position: fixed;
+  z-index: 40;
+  min-width: 148px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #1c2038;
+  border: 1px solid rgba(255,255,255,.14);
+  box-shadow: 0 12px 32px rgba(0,0,0,.45);
+}
+.webp-ctx button {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #fff;
+  text-align: left;
+}
+.webp-ctx button:hover { background: rgba(255,255,255,.1); }
+.toolbar input[type="range"] { width: 108px; margin-left: 8px; accent-color: var(--heading); vertical-align: middle; }
+.webp-dir { width: min(320px, 32vw); }
+.webp-log {
+  flex: none;
+  height: 72px;
+  margin: 0 12px 12px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg1);
+  color: rgba(255,255,255,.62);
+  font: 12px/1.5 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+}
 .page {
   height: 100%;
   min-height: 0;
@@ -2229,6 +2620,8 @@ input[type="text"], input:not([type]), .grow, .name {
   position: relative;
   overflow: hidden;
   background: #16182d;
+  border-radius: 8px;
+  cursor: pointer;
   flex: none;
 }
 .shot.on { outline: 2px solid var(--heading); }
@@ -2239,6 +2632,15 @@ input[type="text"], input:not([type]), .grow, .name {
 .shot.done { outline-color: var(--ok); }
 .shot.error { outline-color: var(--danger); }
 .shot img { width: 100%; height: 100%; object-fit: cover; }
+.shot .hold {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: rgba(255,255,255,.72);
+  font-size: 12px;
+  background: #16182d;
+}
 .shot i {
   position: absolute;
   left: 4px;

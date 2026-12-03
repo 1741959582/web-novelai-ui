@@ -502,11 +502,18 @@ pub(crate) fn save_png_image(img: &RgbaImage, label: &str) -> Result<SavedImage,
 }
 
 fn save_bytes(bytes: &[u8], ext: &str, name: Option<&str>) -> Result<SavedImage, String> {
-    let dir = default_output_dir().join("apng");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(unique_filename(&dir, name, ext));
+    save_bytes_to(&default_output_dir().join("apng"), bytes, ext, name)
+}
+
+fn save_bytes_to(dir: &Path, bytes: &[u8], ext: &str, name: Option<&str>) -> Result<SavedImage, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(unique_filename(dir, name, ext));
     fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let mime = if ext == ".gif" { "image/gif" } else { "image/png" };
+    let mime = match ext {
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        _ => "image/png",
+    };
     Ok(SavedImage {
         path: path.to_string_lossy().into_owned(),
         data_url: format!(
@@ -547,6 +554,151 @@ fn encode_gif(frames: &[RgbaImage], delay_ms: u32) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn push_webp_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn vp8l_payload(still: &[u8]) -> Result<Vec<u8>, String> {
+    if still.len() < 20 || &still[..4] != b"RIFF" || &still[8..12] != b"WEBP" {
+        return Err("WebP 帧编码失败".into());
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= still.len() {
+        let tag = &still[pos..pos + 4];
+        let size = u32::from_le_bytes(still[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let data_at = pos + 8;
+        if data_at + size > still.len() {
+            break;
+        }
+        if tag == b"VP8L" {
+            return Ok(still[data_at..data_at + size].to_vec());
+        }
+        pos = data_at + size + (size & 1);
+    }
+    Err("WebP 帧编码失败".into())
+}
+
+fn still_vp8l(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut still = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("WebP 帧编码失败：{e}"))?;
+    vp8l_payload(&still)
+}
+
+fn apply_quality(img: &mut RgbaImage, quality: u8) {
+    let quality = quality.clamp(1, 100);
+    if quality >= 100 {
+        return;
+    }
+    let step = ((100 - u32::from(quality)) / 2).max(1).min(32);
+    for px in img.pixels_mut() {
+        for channel in 0..3 {
+            px.0[channel] = ((u32::from(px.0[channel]) / step) * step).min(255) as u8;
+        }
+    }
+}
+
+fn encode_animated_webp(frames: &[(&RgbaImage, u32)]) -> Result<Vec<u8>, String> {
+    let (width, height) = frames.first().map(|(img, _)| img.dimensions()).unwrap_or((0, 0));
+    if width == 0 || height == 0 {
+        return Err("没有可编码的帧".into());
+    }
+    let mut body = Vec::new();
+    let mut vp8x = vec![0x02 | 0x10, 0, 0, 0];
+    vp8x.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+    vp8x.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    push_webp_chunk(&mut body, b"VP8X", &vp8x);
+    push_webp_chunk(&mut body, b"ANIM", &[255, 255, 255, 255, 0, 0]);
+    for (img, duration) in frames {
+        if img.dimensions() != (width, height) {
+            return Err("动画帧尺寸必须一致".into());
+        }
+        let bitstream = still_vp8l(img)?;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0u32.to_le_bytes()[..3]);
+        frame.extend_from_slice(&0u32.to_le_bytes()[..3]);
+        frame.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        let hold = (*duration).min(0x00FF_FFFF);
+        frame.extend_from_slice(&hold.to_le_bytes()[..3]);
+        frame.push(0b0000_0011);
+        push_webp_chunk(&mut frame, b"VP8L", &bitstream);
+        push_webp_chunk(&mut body, b"ANMF", &frame);
+    }
+    let mut file = Vec::new();
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(body.len() as u32 + 4).to_le_bytes());
+    file.extend_from_slice(b"WEBP");
+    file.extend_from_slice(&body);
+    Ok(file)
+}
+
+fn encode_cover_webp(cover: &RgbaImage, real: &RgbaImage, hold_ms: u32, pad: [u8; 4], quality: u8) -> Result<Vec<u8>, String> {
+    let mut real = limit_side(real.clone());
+    let (width, height) = real.dimensions();
+    if width == 0 || height == 0 {
+        return Err("真图尺寸无效".into());
+    }
+    let mut cover = fit_contain(&limit_side(cover.clone()), width, height, pad);
+    apply_quality(&mut cover, quality);
+    apply_quality(&mut real, quality);
+    encode_animated_webp(&[(&cover, 100), (&real, hold_ms.clamp(20, 600_000))])
+}
+
+#[tauri::command]
+pub fn apng_cover_webp(
+    cover: String,
+    real: String,
+    delay_ms: Option<u32>,
+    quality: Option<u8>,
+    pad_color: Option<String>,
+    name: Option<String>,
+    out_dir: Option<String>,
+) -> Result<SavedImage, String> {
+    let pad = parse_color(pad_color.as_deref().unwrap_or("#ffffff"));
+    let bytes = encode_cover_webp(
+        &decode_data_url(&cover)?,
+        &decode_data_url(&real)?,
+        delay_ms.unwrap_or(60_000),
+        pad,
+        quality.unwrap_or(100),
+    )?;
+    let fallback = default_output_dir().join("apng");
+    let dir = match out_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => fallback,
+    };
+    save_bytes_to(&dir, &bytes, ".webp", name.as_deref())
+}
+
+#[tauri::command]
+pub fn apng_open_dir(dir: String) -> Result<(), String> {
+    let path = Path::new(dir.trim());
+    if !path.is_dir() {
+        return Err("目录不存在".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let native = path.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("explorer")
+            .raw_arg(format!("\"{native}\""))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+    Ok(())
 }
 
 fn align_frames(frames: &[RgbaImage], pad: [u8; 4], by_first: bool) -> Vec<RgbaImage> {
@@ -941,6 +1093,9 @@ unsafe fn windows_set_clipboard(hdrop: &[u8]) -> Result<(), String> {
 }
 
 fn extract_hidden(data: &[u8]) -> Result<Vec<RgbaImage>, String> {
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return extract_webp_reals(data);
+    }
     if data.len() < 16 || &data[..8] != PNG_SIG {
         let img = image::load_from_memory(data).map_err(|e| e.to_string())?.to_rgba8();
         return Ok(vec![img]);
@@ -976,6 +1131,28 @@ fn extract_hidden(data: &[u8]) -> Result<Vec<RgbaImage>, String> {
         frames.push(img);
     }
     Ok(frames)
+}
+
+fn extract_webp_reals(data: &[u8]) -> Result<Vec<RgbaImage>, String> {
+    use image::AnimationDecoder;
+    use std::io::Cursor;
+    let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+    if !decoder.has_animation() {
+        let img = image::load_from_memory(data).map_err(|e| e.to_string())?.to_rgba8();
+        return Ok(vec![img]);
+    }
+    let frames = decoder
+        .into_frames()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut images: Vec<RgbaImage> = frames.into_iter().map(|frame| frame.into_buffer()).collect();
+    if images.len() > 1 {
+        images.remove(0);
+    }
+    if images.is_empty() {
+        return Err("没有从这张 WebP 里拆出帧".into());
+    }
+    Ok(images)
 }
 
 fn mean_abs_diff(a: &RgbaImage, b: &RgbaImage) -> u32 {
@@ -1298,5 +1475,25 @@ mod tests {
             pos += 12 + len;
         }
         false
+    }
+
+    #[test]
+    fn cover_webp_restore_returns_the_real_frame() {
+        use super::{encode_cover_webp, limit_side, mean_abs_diff};
+        use image::Rgba;
+        let mut cover = RgbaImage::new(32, 24);
+        for px in cover.pixels_mut() {
+            *px = Rgba([10, 20, 30, 255]);
+        }
+        let mut real = RgbaImage::new(18, 40);
+        for (index, px) in real.pixels_mut().enumerate() {
+            *px = Rgba([((index * 2) % 250) as u8, 80, 160, 255]);
+        }
+        let bytes = encode_cover_webp(&cover, &real, 60_000, [255, 255, 255, 255], 100).unwrap();
+        let restored = extract_hidden(&bytes).unwrap();
+        let expected = limit_side(real);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].dimensions(), expected.dimensions());
+        assert_eq!(mean_abs_diff(&restored[0], &expected), 0);
     }
 }
