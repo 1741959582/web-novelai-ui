@@ -2,6 +2,13 @@
 
 从新到旧。安装包在 [最新发行版](https://github.com/caiweida/web-novelai-ui/releases/latest)。已安装的程序启动后会读到新版本，顶栏可以点「立即更新」。
 
+## [1.0.14](https://github.com/caiweida/web-novelai-ui/releases/tag/v1.0.14)
+
+- APNG 增加双帧 WebP。一张封面配多张真图，可以批量生成。缩略图是封面，点开才是真图。画质、停留时间和留边颜色可以调。生成后会还原最后一张，核对点开的是真图。
+- 隐身模式也会盖住 APNG 伪装和双帧 WebP 里的封面和真图，点一下才显示。
+- 精准参考库和 Vibe 库的卡片可以点开放大，右键复制图片。列表在窗口里滚动。
+- 在资源管理器里定位文件时，路径中的空格不会再把选中弄丢。
+
 ## [1.0.13](https://github.com/caiweida/web-novelai-ui/releases/tag/v1.0.13)
 
 - V5 精准参考可以选角色和风格、角色、风格、服装。角色和「角色和风格」可以优先相同服装，强度可以手动输入。
