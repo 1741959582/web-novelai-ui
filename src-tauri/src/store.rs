@@ -230,12 +230,51 @@ fn load_file() -> PersistFile {
         .unwrap_or_default()
 }
 
+fn would_wipe_library(disk: &PersistFile, next: &PersistFile) -> bool {
+    if disk.history.len() >= 10 && next.history.is_empty() {
+        return true;
+    }
+    !disk.sessions.is_empty()
+        && next.sessions.is_empty()
+        && next.history.len() + 20 < disk.history.len()
+}
+
 fn save_file(data: &PersistFile) -> Result<(), String> {
     let path = persist_path()?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(data).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    fs::rename(tmp, path).map_err(|e| e.to_string())
+    if path.exists() {
+        let existing_text = fs::read_to_string(&path)
+            .map_err(|e| format!("读不到现有存档，已停止写入：{e}"))?;
+        match serde_json::from_str::<PersistFile>(&existing_text) {
+            Ok(disk) => {
+                if would_wipe_library(&disk, data) {
+                    let _ = fs::copy(&path, path.with_file_name("state.json.bak"));
+                    return Err("这次写入会把本地会话和历史清空，已取消，原文件还在。".into());
+                }
+                let _ = fs::copy(&path, path.with_file_name("state.json.bak"));
+            }
+            Err(err) => {
+                let _ = fs::copy(&path, path.with_file_name("state.json.broken"));
+                return Err(format!(
+                    "存档文件损坏，已保留原文件并复制为 state.json.broken，没有覆盖：{err}"
+                ));
+            }
+        }
+    }
+    let body = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    let tmp = path.with_file_name(format!(
+        "state.{}.{}.json.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 pub fn load_settings() -> AppSettings {
@@ -1378,7 +1417,34 @@ pub fn session_new() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_name, windows_select_arg};
+    use super::{folder_name, windows_select_arg, would_wipe_library, PersistFile};
+
+    #[test]
+    fn save_refuses_to_replace_a_library_with_an_empty_one() {
+        let disk = PersistFile {
+            history: vec![super::HistoryItem {
+                id: "1".into(),
+                path: "a.png".into(),
+                created_at: String::new(),
+                model: String::new(),
+                prompt: String::new(),
+                negative_prompt: String::new(),
+                seed: 0,
+                width: 1,
+                height: 1,
+                steps: 1,
+                sampler: String::new(),
+                kind: String::new(),
+                session_id: String::new(),
+                group_id: String::new(),
+            }; 10],
+            ..PersistFile::default()
+        };
+        assert!(would_wipe_library(&disk, &PersistFile::default()));
+        let mut kept = disk.clone();
+        kept.history.pop();
+        assert!(!would_wipe_library(&disk, &kept));
+    }
 
     #[test]
     fn folder_name_keeps_group_title() {

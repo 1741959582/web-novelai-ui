@@ -435,7 +435,7 @@ async function save() {
           <input v-model="store.settings.stealthMode" type="checkbox" @change="store.saveSettings()" />
           打开后进生图页不显示图片
         </label>
-        <p class="hint">示例图收成「点击显示」。生成过程和大图浏览也先收起，点一下才看到图。历史、批量队列，以及 APNG 伪装和双帧 WebP 的封面、真图，同样要点一下才出现。</p>
+        <p class="hint">示例图收成「点击显示」。生成过程和大图浏览也先收起，点一下才看到图。历史、批量队列，以及 APNG 伪装、双帧 WebP、清除元数据和加签名里的图，同样要点一下才出现。</p>
       </div>
 
       <NaiAgentSettings v-else-if="tab === 'agent'" />

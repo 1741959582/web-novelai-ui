@@ -23,14 +23,38 @@ import {
   type CensorStatus,
   type SavedImage,
 } from "@/api/tauri";
-import { useApngStore, type ApngItem } from "@/stores/apng";
+import { useApngStore, type ApngItem, type ApngTab } from "@/stores/apng";
+import {
+  ART_FONTS,
+  BUILTIN_FONTS,
+  CHINESE_FONTS,
+  SCRIPT_FONTS,
+  SIGNATURE_FONTS,
+  cssFont,
+  drawSignature,
+  fontCoversLatinOnly,
+  fontFamilyCss,
+  installArtFonts,
+  installBundledFonts,
+  installFont,
+  loadCustomFonts,
+  loadImage,
+  loadSignLibrary,
+  renderSigned,
+  shrinkDataUrl,
+  writeCustomFonts,
+  writeSignLibrary,
+  type ArtFont,
+  type SignBox,
+  type SignRecord,
+} from "@/utils/signature";
 import { useAppStore } from "@/stores/app";
 import NaiIcon from "@/components/NaiIcon.vue";
 
 const store = useApngStore();
 const app = useAppStore();
 const busy = ref(false);
-type QueueImage = SavedImage & { sourcePath?: string; sourceDataUrl?: string; id: string; censored?: boolean; block?: number; grained?: boolean };
+type QueueImage = SavedImage & { sourcePath?: string; sourceDataUrl?: string; id: string; censored?: boolean; block?: number; grained?: boolean; signed?: boolean };
 const extra = ref<QueueImage[]>([]);
 const webpDelay = ref(60000);
 const webpQuality = ref(100);
@@ -132,6 +156,7 @@ function queueSnapshot() {
       censored: item.censored,
       block: item.block,
       grained: item.grained,
+      signed: item.signed,
     })),
   };
 }
@@ -153,8 +178,8 @@ function rememberQueue() {
   }, 0);
 }
 
-function isApngTab(tab: string | null | undefined): tab is "disguise" | "gif" | "webp" | "restore" | "meta" | "mosaic" | "noise" {
-  return tab === "disguise" || tab === "gif" || tab === "webp" || tab === "restore" || tab === "meta" || tab === "mosaic" || tab === "noise";
+function isApngTab(tab: string | null | undefined): tab is ApngTab {
+  return tab === "disguise" || tab === "gif" || tab === "webp" || tab === "restore" || tab === "meta" || tab === "mosaic" || tab === "noise" || tab === "sign";
 }
 
 async function restoreWebpCover() {
@@ -168,7 +193,11 @@ async function restoreWebpCover() {
 }
 
 function isImageQueue(tab: string) {
-  return tab === "meta" || tab === "mosaic" || tab === "noise";
+  return tab === "meta" || tab === "mosaic" || tab === "noise" || tab === "sign";
+}
+
+function keepsQueue(tab: string) {
+  return tab === "mosaic" || tab === "noise" || tab === "sign";
 }
 
 async function restoreQueue() {
@@ -435,6 +464,7 @@ const tabs = [
   { id: "meta", label: "清除元数据" },
   { id: "mosaic", label: "打马赛克" },
   { id: "noise", label: "添加杂色" },
+  { id: "sign", label: "加签名" },
 ] as const;
 
 const antiSwallow = ref(localStorage.getItem("nai-apng-anti-swallow") !== "0");
@@ -449,6 +479,159 @@ const grainSize = ref(Math.min(12, Math.max(1, Number(localStorage.getItem("nai-
 const grainColor = ref(localStorage.getItem("nai-grain-color") !== "0");
 const grainSaveDir = ref(localStorage.getItem("nai-grain-save-dir") || "");
 const grainSaveLabel = computed(() => dirLabel(grainSaveDir.value));
+
+function readSignDraft() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("nai-sign-draft") || "null") as Record<string, unknown> | null;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function clampSignScale(kind: "png" | "text", value: number) {
+  if (kind === "png") return Math.min(0.85, Math.max(0.06, value));
+  return Math.min(0.36, Math.max(0.025, value));
+}
+
+const savedSign = readSignDraft();
+const signKind = ref<"png" | "text">(savedSign.kind === "png" ? "png" : "text");
+const signText = ref(typeof savedSign.text === "string" ? savedSign.text : "");
+const signFont = ref(typeof savedSign.font === "string" && savedSign.font ? savedSign.font : BUILTIN_FONTS[0].family);
+const signColor = ref(typeof savedSign.color === "string" && savedSign.color ? savedSign.color : "#ffffff");
+const signStroke = ref(savedSign.stroke !== false);
+const signTextScale = ref(clampSignScale("text", Number(savedSign.textScale) || 0.09));
+const signPngScale = ref(clampSignScale("png", Number(savedSign.pngScale) || 0.28));
+const signOpacity = ref(Math.min(1, Math.max(0.15, Number(savedSign.opacity) || 0.92)));
+const signX = ref(Math.min(1, Math.max(0, Number(savedSign.x) || 0.78)));
+const signY = ref(Math.min(1, Math.max(0, Number(savedSign.y) || 0.9)));
+const signName = ref(typeof savedSign.name === "string" ? savedSign.name : "");
+const signPng = ref("");
+const signPngName = ref("");
+const signEditingId = ref("");
+const signLibrary = ref<SignRecord[]>([]);
+const customFonts = ref<ArtFont[]>([]);
+const signSaveDir = ref(localStorage.getItem("nai-sign-save-dir") || "");
+const signSaveLabel = computed(() => dirLabel(signSaveDir.value));
+const signFonts = computed(() => [...BUILTIN_FONTS, ...customFonts.value]);
+const fontMenu = ref(false);
+const fontTick = ref(0);
+const fontButton = ref<HTMLButtonElement | null>(null);
+const fontMenuBox = ref({ top: "0px", left: "0px", width: "420px" });
+const fontGroups = computed(() => [
+  { label: "中文艺术", fonts: ART_FONTS },
+  { label: "系统中文", fonts: CHINESE_FONTS },
+  { label: "英文签名", fonts: SIGNATURE_FONTS },
+  { label: "本机手写", fonts: SCRIPT_FONTS },
+  ...(customFonts.value.length ? [{ label: "上传的字体", fonts: customFonts.value }] : []),
+]);
+const currentSignFont = computed(() => signFonts.value.find((font) => font.family === signFont.value));
+function fontSample(font?: ArtFont) {
+  const text = signText.value.trim();
+  if (font && fontCoversLatinOnly(font)) {
+    const latin = text.replace(/[^\u0020-\u007E]/g, " ").replace(/\s+/g, " ").trim();
+    return latin || "Signature";
+  }
+  return text || "签名";
+}
+const latinOnChinese = computed(() => !!currentSignFont.value && fontCoversLatinOnly(currentSignFont.value) && /[\u3400-\u9fff]/.test(signText.value));
+function placeFontMenu() {
+  const box = fontButton.value?.getBoundingClientRect();
+  if (!box) return;
+  const width = Math.min(440, window.innerWidth - 16);
+  const left = Math.max(8, Math.min(box.left, window.innerWidth - width - 8));
+  fontMenuBox.value = { top: `${box.bottom + 6}px`, left: `${left}px`, width: `${width}px` };
+}
+function toggleFontMenu() {
+  fontMenu.value = !fontMenu.value;
+  if (!fontMenu.value) return;
+  placeFontMenu();
+  void installArtFonts().then(() => {
+    fontTick.value += 1;
+    if (store.tab === "sign") void paintSignPreview();
+  });
+}
+async function chooseFont(font: ArtFont) {
+  signFont.value = font.family;
+  fontMenu.value = false;
+  try {
+    if (font.file || font.dataUrl) {
+      await installFont(font);
+      await document.fonts.load(cssFont(font.family, 64));
+    }
+  } catch {
+    app.status = `${font.label} 没能载入，画布会改用系统字`;
+  }
+  fontTick.value += 1;
+  void paintSignPreview();
+}
+const signScale = computed({
+  get: () => (signKind.value === "png" ? signPngScale.value : signTextScale.value),
+  set: (value: number) => {
+    if (signKind.value === "png") signPngScale.value = clampSignScale("png", Number(value) || 0.28);
+    else signTextScale.value = clampSignScale("text", Number(value) || 0.09);
+  },
+});
+const signCanvas = ref<HTMLCanvasElement | null>(null);
+const signImageCache = new Map<string, Promise<HTMLImageElement>>();
+let signPaintToken = 0;
+let signDrag: { dx: number; dy: number } | null = null;
+let signFrame: { x: number; y: number; w: number; h: number } | null = null;
+let signBox: SignBox | null = null;
+
+watch(
+  () => ({
+    kind: signKind.value,
+    text: signText.value,
+    font: signFont.value,
+    color: signColor.value,
+    stroke: signStroke.value,
+    textScale: signTextScale.value,
+    pngScale: signPngScale.value,
+    opacity: signOpacity.value,
+    x: signX.value,
+    y: signY.value,
+    name: signName.value,
+  }),
+  (draft) => localStorage.setItem("nai-sign-draft", JSON.stringify(draft)),
+);
+
+function signDraftNow() {
+  return {
+    kind: signKind.value,
+    text: signText.value,
+    font: signFont.value,
+    color: signColor.value,
+    stroke: signStroke.value,
+  };
+}
+
+function signPlaceNow() {
+  return {
+    x: signX.value,
+    y: signY.value,
+    scale: signScale.value,
+    opacity: signOpacity.value,
+  };
+}
+
+function signReady() {
+  if (signKind.value === "png") return !!signPng.value;
+  return !!signText.value.trim();
+}
+
+function cachedSignImage(src: string) {
+  let pending = signImageCache.get(src);
+  if (!pending) {
+    pending = loadImage(src);
+    signImageCache.set(src, pending);
+    if (signImageCache.size > 24) {
+      const first = signImageCache.keys().next().value;
+      if (first) signImageCache.delete(first);
+    }
+  }
+  return pending;
+}
 
 watch([grainAmount, grainSize, grainColor], () => {
   const amount = Math.min(80, Math.max(1, Math.round(Number(grainAmount.value) || 18)));
@@ -473,6 +656,26 @@ function reveal(key: string) {
 function visible(key: string) {
   return !stealthOn.value || !!shown.value[key];
 }
+function queueHeld(id: string | undefined, kind: "view" | "shot") {
+  if (!id || (store.tab !== "meta" && store.tab !== "sign")) return false;
+  return !visible(`${store.tab}-${kind}:${id}`);
+}
+function carryMetaShown(before: QueueImage[], after: QueueImage[]) {
+  if (!stealthOn.value) return;
+  const next = { ...shown.value };
+  const count = Math.min(before.length, after.length);
+  for (let i = 0; i < count; i += 1) {
+    for (const kind of ["shot", "view"] as const) {
+      const oldKey = `meta-${kind}:${before[i].id}`;
+      if (next[oldKey]) next[`meta-${kind}:${after[i].id}`] = true;
+    }
+  }
+  shown.value = next;
+}
+function onQueueViewClick() {
+  if ((store.tab !== "meta" && store.tab !== "sign") || !previewFile.value) return;
+  reveal(`${store.tab}-view:${previewFile.value.id}`);
+}
 const previewFile = computed(() => {
   if (!extra.value.length) return null;
   if (isImageQueue(store.tab)) {
@@ -480,6 +683,29 @@ const previewFile = computed(() => {
   }
   return extra.value[0];
 });
+
+watch(
+  () => ({
+    tab: store.tab,
+    id: previewFile.value?.id,
+    src: previewFile.value ? signBaseOf(previewFile.value) : "",
+    kind: signKind.value,
+    text: signText.value,
+    font: signFont.value,
+    color: signColor.value,
+    stroke: signStroke.value,
+    png: signPng.value,
+    x: signX.value,
+    y: signY.value,
+    scale: signScale.value,
+    opacity: signOpacity.value,
+    open: previewFile.value ? !queueHeld(previewFile.value.id, "view") : false,
+  }),
+  () => {
+    if (store.tab !== "sign") return;
+    void nextTick(() => requestAnimationFrame(() => { void paintSignPreview(); }));
+  },
+);
 
 function numberedName(index: number, total: number) {
   return String(index + 1).padStart(String(Math.max(total, 1)).length, "0");
@@ -638,7 +864,7 @@ async function run<T>(fn: () => Promise<T>) {
   }
 }
 
-async function fromPicker(target: "cover" | "reals" | "gif" | "restore" | "meta" | "mosaic" | "noise" | "disguise") {
+async function fromPicker(target: ApngTab | "cover" | "reals" | "disguise") {
   const files = byFileName(await pickImages());
   if (!files.length) return;
   if (target === "cover") await store.setCover(files[0].dataUrl);
@@ -655,11 +881,13 @@ async function fromPicker(target: "cover" | "reals" | "gif" | "restore" | "meta"
     const incoming = await Promise.all(
       files.map(async (file) => withId({ ...file, sourcePath: file.path, dataUrl: target === "meta" ? await cleanPreview(file.dataUrl) : file.dataUrl })),
     );
-    if (target === "mosaic" || target === "noise") {
+    if (keepsQueue(target)) {
       extra.value = [...extra.value, ...incoming];
       metaActive.value = Math.max(extra.value.length - incoming.length, 0);
       metaPicked.value = [extra.value[metaActive.value].id];
-      app.status = `已加入 ${incoming.length} 张，队列共 ${extra.value.length} 张`;
+      app.status = target === "sign"
+        ? `已加入 ${incoming.length} 张，在图上拖动就能放签名`
+        : `已加入 ${incoming.length} 张，队列共 ${extra.value.length} 张`;
     } else {
       metaActive.value = 0;
       metaPicked.value = [];
@@ -757,7 +985,7 @@ async function cleanPreview(dataUrl: string) {
   }
 }
 
-async function fromFiles(files: FileList | null, target: "cover" | "reals" | "gif" | "restore" | "meta" | "mosaic" | "noise" | "disguise") {
+async function fromFiles(files: FileList | null, target: ApngTab | "cover" | "reals" | "disguise") {
   if (!files?.length) return;
   const list = Array.from(files).sort((a, b) => a.name.localeCompare(b.name, "zh", { numeric: true, sensitivity: "base" }));
   if (target === "restore") {
@@ -777,12 +1005,13 @@ async function fromFiles(files: FileList | null, target: "cover" | "reals" | "gi
       }),
     );
     extra.value = [...extra.value, ...incoming];
-    if (target === "mosaic" || target === "noise") {
+    if (keepsQueue(target)) {
       metaActive.value = Math.max(extra.value.length - incoming.length, 0);
       metaPicked.value = [extra.value[metaActive.value].id];
     }
     if (target === "meta") app.status = `已加入 ${incoming.length} 张，拖动缩略图可以调整顺序`;
     if (target === "noise") app.status = `已加入 ${incoming.length} 张，点添加杂色`;
+    if (target === "sign") app.status = `已加入 ${incoming.length} 张，在图上拖动就能放签名`;
     return;
   }
   for (const file of list) {
@@ -805,6 +1034,7 @@ async function onPaste(ev: ClipboardEvent) {
   else if (store.tab === "meta") await fromFiles(asFileList(files), "meta");
   else if (store.tab === "mosaic") await fromFiles(asFileList(files), "mosaic");
   else if (store.tab === "noise") await fromFiles(asFileList(files), "noise");
+  else if (store.tab === "sign") await fromFiles(asFileList(files), "sign");
 }
 
 function asFileList(files: File[]) {
@@ -1014,6 +1244,7 @@ function onMetaPointerDown(index: number, ev: PointerEvent) {
   if (!queueCanSort() || ev.button !== 0) return;
   const item = extra.value[index];
   if (!item) return;
+  if (store.tab === "meta" || store.tab === "sign") reveal(`${store.tab}-shot:${item.id}`);
   metaDownCtrl = ev.ctrlKey || ev.metaKey;
   metaDownShift = ev.shiftKey;
   metaWasPicked = metaPicked.value.includes(item.id);
@@ -1166,12 +1397,16 @@ function copyFromWebpMenu() {
 function onWebpMenuAway(ev: Event) {
   if (Date.now() - webpMenuOpenedAt < 300) return;
   const target = ev.target as HTMLElement | null;
+  if (!target?.closest(".font-pick")) fontMenu.value = false;
   if (target?.closest(".webp-ctx")) return;
   webpMenu.value = null;
 }
 
 function onWebpMenuKey(ev: KeyboardEvent) {
-  if (ev.key === "Escape") webpMenu.value = null;
+  if (ev.key === "Escape") {
+    webpMenu.value = null;
+    fontMenu.value = false;
+  }
 }
 
 function onWebpDrop(ev: DragEvent) {
@@ -1315,14 +1550,16 @@ async function restore() {
 
 async function strip() {
   if (!extra.value.length) return;
+  const before = extra.value.slice();
   const outs: QueueImage[] = [];
   await run(async () => {
-    for (const [index, src] of extra.value.entries()) {
-      const saved = await apngStrip(src.dataUrl, numberedName(index, extra.value.length));
+    for (const [index, src] of before.entries()) {
+      const saved = await apngStrip(src.dataUrl, numberedName(index, before.length));
       outs.push(withId({ ...saved, sourcePath: src.sourcePath || src.path }));
     }
   });
   extra.value = outs;
+  carryMetaShown(before, outs);
   readyToFile.value = outs.length > 0;
   const last = numberedName(Math.max(outs.length - 1, 0), outs.length);
   app.status = outs.length > 1
@@ -1418,6 +1655,356 @@ async function saveGrain() {
     const last = numberedName(Math.max(queued.length - 1, 0), queued.length);
     app.status = result.moved
       ? `已把 ${result.moved} 张杂色图保存到 ${dest}，从 ${numberedName(0, queued.length)}.png 到 ${last}.png`
+      : "这些图片已经在所选位置";
+  });
+}
+
+function signBaseOf(item: QueueImage) {
+  return item.sourceDataUrl || item.dataUrl;
+}
+
+async function bootSigns() {
+  try {
+    await installBundledFonts();
+    void installArtFonts().then(() => {
+      fontTick.value += 1;
+      if (store.tab === "sign") void paintSignPreview();
+    });
+    const [library, fonts] = await Promise.all([loadSignLibrary(), loadCustomFonts()]);
+    signLibrary.value = library;
+    const ready: ArtFont[] = [];
+    for (const font of fonts) {
+      try {
+        await installFont(font);
+        ready.push(font);
+      } catch {
+        /* 打不开的字体不再留在库里 */
+      }
+    }
+    customFonts.value = ready;
+    if (ready.length !== fonts.length) await writeCustomFonts(ready);
+    if (!signFonts.value.some((item) => item.family === signFont.value)) signFont.value = BUILTIN_FONTS[0].family;
+  } catch {
+    /* 签名库打不开时，这次仍可以现写 */
+  }
+  if (store.tab === "sign") void paintSignPreview();
+}
+
+async function paintSignPreview() {
+  const token = ++signPaintToken;
+  const canvas = signCanvas.value;
+  const file = previewFile.value;
+  if (!canvas || store.tab !== "sign" || !file) return;
+  const view = canvas.parentElement;
+  if (!view) return;
+  const src = signBaseOf(file);
+  const img = await cachedSignImage(src);
+  if (token !== signPaintToken || store.tab !== "sign") return;
+  const current = previewFile.value;
+  if (!current || signBaseOf(current) !== src) return;
+  const cssW = Math.max(1, view.clientWidth - 16);
+  const cssH = Math.max(1, view.clientHeight - 16);
+  if (cssW < 8 || cssH < 8) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(cssW * dpr);
+  canvas.height = Math.floor(cssH * dpr);
+  canvas.style.width = `${cssW}px`;
+  canvas.style.height = `${cssH}px`;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  const fit = Math.min(cssW / img.width, cssH / img.height);
+  const dw = img.width * fit;
+  const dh = img.height * fit;
+  const ox = (cssW - dw) / 2;
+  const oy = (cssH - dh) / 2;
+  signFrame = { x: ox, y: oy, w: dw, h: dh };
+  ctx.drawImage(img, ox, oy, dw, dh);
+  const draft = signDraftNow();
+  const mark = draft.kind === "png" && signPng.value ? await cachedSignImage(signPng.value) : null;
+  if (token !== signPaintToken) return;
+  const box = drawSignature(ctx, signFrame, mark, draft, signPlaceNow());
+  signBox = box;
+  if (!box) return;
+  ctx.save();
+  ctx.strokeStyle = "rgba(245,243,194,0.9)";
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1;
+  ctx.strokeRect(box.x - 6, box.y - 6, box.w + 12, box.h + 12);
+  ctx.restore();
+}
+
+function signPoint(ev: PointerEvent) {
+  const canvas = signCanvas.value;
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+}
+
+function moveSignTo(px: number, py: number) {
+  if (!signFrame?.w || !signFrame.h) return;
+  signX.value = Math.min(1, Math.max(0, (px - signFrame.x) / signFrame.w));
+  signY.value = Math.min(1, Math.max(0, (py - signFrame.y) / signFrame.h));
+}
+
+function onSignDown(ev: PointerEvent) {
+  if (!signFrame) return;
+  const point = signPoint(ev);
+  if (!point) return;
+  const box = signBox;
+  const hit = !!box && point.x >= box.x - 8 && point.x <= box.x + box.w + 8 && point.y >= box.y - 8 && point.y <= box.y + box.h + 8;
+  if (hit && box) signDrag = { dx: point.x - (box.x + box.w / 2), dy: point.y - (box.y + box.h / 2) };
+  else {
+    signDrag = { dx: 0, dy: 0 };
+    moveSignTo(point.x, point.y);
+  }
+  (ev.currentTarget as HTMLElement).setPointerCapture?.(ev.pointerId);
+}
+
+function onSignMove(ev: PointerEvent) {
+  if (!signDrag) return;
+  const point = signPoint(ev);
+  if (!point) return;
+  moveSignTo(point.x - signDrag.dx, point.y - signDrag.dy);
+}
+
+function onSignUp() {
+  signDrag = null;
+}
+
+function pickSignKind(kind: "png" | "text") {
+  signKind.value = kind;
+}
+
+async function onSignPng(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    signPng.value = await shrinkDataUrl(await readFile(file), 800);
+    signPngName.value = file.name.replace(/\.[^.]+$/, "") || "图片签名";
+    signKind.value = "png";
+    if (!signName.value.trim()) signName.value = signPngName.value;
+    signEditingId.value = "";
+  } catch (error) {
+    app.status = error instanceof Error ? error.message : "这张签名图读不出来";
+  }
+}
+
+async function onSignFontFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) {
+    app.status = "字体文件超过 4MB，换一个小一点的";
+    return;
+  }
+  if (customFonts.value.length >= 8) {
+    app.status = "自己的字体最多留 8 个，先删掉不用的";
+    return;
+  }
+  try {
+    const id = crypto.randomUUID();
+    const family = `nai-sign-${id}`;
+    const dataUrl = await readFile(file);
+    const font = { id, label: file.name.replace(/\.[^.]+$/, "") || "自己的字体", family, dataUrl };
+    await installFont(font);
+    customFonts.value = [...customFonts.value, font];
+    signFont.value = family;
+    signKind.value = "text";
+    await writeCustomFonts(customFonts.value);
+    app.status = `已加上字体 ${font.label}`;
+  } catch (error) {
+    app.status = error instanceof Error ? error.message : "这个字体打不开";
+  }
+}
+
+async function saveSignToLibrary() {
+  if (!signReady()) {
+    app.status = signKind.value === "png" ? "先选一张 PNG 签名" : "先写上要签的字";
+    return;
+  }
+  const image = signKind.value === "png" ? await shrinkDataUrl(signPng.value, 640) : "";
+  const name = signName.value.trim() || (signKind.value === "text" ? signText.value.trim() : signPngName.value) || "签名";
+  const record: SignRecord = {
+    id: signEditingId.value || crypto.randomUUID(),
+    name,
+    kind: signKind.value,
+    image,
+    text: signText.value.trim(),
+    font: signFont.value,
+    color: signColor.value,
+    stroke: signStroke.value,
+    createdAt: signLibrary.value.find((item) => item.id === signEditingId.value)?.createdAt || Date.now(),
+  };
+  const rest = signLibrary.value.filter((item) => item.id !== record.id);
+  signLibrary.value = [record, ...rest].slice(0, 30);
+  signEditingId.value = record.id;
+  signName.value = name;
+  try {
+    await writeSignLibrary(signLibrary.value);
+    app.status = `已存入签名库：${name}`;
+  } catch {
+    app.status = `「${name}」先留在这次打开里，没能写进本机`;
+  }
+}
+
+function forkSign() {
+  signEditingId.value = "";
+  app.status = "下一次存入会变成一条新签名";
+}
+
+async function removeCurrentFont() {
+  const font = customFonts.value.find((item) => item.family === signFont.value);
+  if (!font) return;
+  if (signLibrary.value.some((item) => item.font === font.family)) {
+    app.status = "签名库里还有条目用这款字体，先去掉那些签名";
+    return;
+  }
+  customFonts.value = customFonts.value.filter((item) => item.family !== font.family);
+  signFont.value = BUILTIN_FONTS[0].family;
+  try {
+    await writeCustomFonts(customFonts.value);
+  } catch {
+    app.status = "这款字体已从列表拿掉，但本机记录没能更新";
+    return;
+  }
+  app.status = `已去掉字体 ${font.label}`;
+}
+
+async function useSign(item: SignRecord) {
+  signEditingId.value = item.id;
+  signKind.value = item.kind;
+  signText.value = item.text;
+  signFont.value = item.font || BUILTIN_FONTS[0].family;
+  signColor.value = item.color || "#ffffff";
+  signStroke.value = item.stroke;
+  signName.value = item.name;
+  signPng.value = item.image || "";
+  signPngName.value = item.kind === "png" ? item.name : "";
+  const font = customFonts.value.find((entry) => entry.family === item.font);
+  if (font) {
+    try {
+      await installFont(font);
+    } catch {
+      app.status = `字体 ${font.label} 打不开，已改用楷体`;
+      signFont.value = BUILTIN_FONTS[0].family;
+    }
+  }
+  try {
+    await document.fonts.load(cssFont(signFont.value, 48));
+  } catch {
+    /* 系统里没有这款字时，画布会用后面的楷体 */
+  }
+  void paintSignPreview();
+}
+
+async function removeSign(id: string) {
+  const item = signLibrary.value.find((entry) => entry.id === id);
+  signLibrary.value = signLibrary.value.filter((entry) => entry.id !== id);
+  if (signEditingId.value === id) signEditingId.value = "";
+  try {
+    await writeSignLibrary(signLibrary.value);
+  } catch {
+    app.status = "这条已从列表拿掉，但本机记录没能更新";
+    return;
+  }
+  app.status = item ? `已从签名库去掉 ${item.name}` : "已从签名库去掉";
+}
+
+async function chooseSignDir() {
+  const picked = await pickOutputDir();
+  if (!picked) return "";
+  signSaveDir.value = picked;
+  localStorage.setItem("nai-sign-save-dir", picked);
+  app.status = `签名保存位置：${picked}`;
+  return picked;
+}
+
+async function applySign(all: boolean) {
+  if (!extra.value.length) return;
+  if (!signReady()) {
+    app.status = signKind.value === "png" ? "先选一张 PNG 签名" : "先写上要签的字";
+    return;
+  }
+  const indexes = all
+    ? extra.value.map((_, index) => index)
+    : [Math.min(metaActive.value, extra.value.length - 1)];
+  const draft = signDraftNow();
+  if (draft.kind === "text") {
+    const bundled = [...ART_FONTS, ...SIGNATURE_FONTS].find((font) => font.family === draft.font);
+    if (bundled) {
+      try {
+        await installFont(bundled);
+      } catch {
+        /* 下面的 load 失败时画布会退回手写体 */
+      }
+    }
+    try {
+      await document.fonts.load(cssFont(draft.font, 64));
+    } catch {
+      /* 系统里没有这款字时，画布会用后面的手写体 */
+    }
+  }
+  const place = signPlaceNow();
+  const mark = draft.kind === "png" ? await cachedSignImage(signPng.value) : null;
+  const next = extra.value.slice();
+  await run(async () => {
+    for (const index of indexes) {
+      const src = next[index];
+      app.status = `正在签名 ${index + 1}/${extra.value.length}`;
+      const base = signBaseOf(src);
+      const dataUrl = await renderSigned(base, mark, draft, place);
+      let saved: SavedImage;
+      try {
+        saved = await censorSavePng(dataUrl);
+      } catch {
+        saved = { path: "", dataUrl };
+      }
+      const baked = withId({
+        path: saved.path,
+        dataUrl: saved.dataUrl,
+        sourcePath: src.sourcePath || src.path,
+        sourceDataUrl: base,
+      });
+      next[index] = { ...baked, id: src.id, censored: src.censored, block: src.block, grained: src.grained, signed: true };
+    }
+  });
+  extra.value = next;
+  const where = all ? "同一位置" : "当前这张";
+  const unwritten = indexes.filter((index) => !next[index]?.path).length;
+  app.status = unwritten
+    ? `签名已经画上，但有 ${unwritten} 张没写成文件`
+    : `已给 ${indexes.length} 张按${where}加上签名。再点一次会按原图重签。`;
+}
+
+async function saveSigned() {
+  const queued = extra.value.filter((item) => item.signed && item.path);
+  const memory = extra.value.some((item) => item.signed && !item.path);
+  if (!queued.length) {
+    app.status = memory ? "签名已经画上，但还没写成文件。请在桌面版里再点一次签名。" : "先给图片加上签名";
+    return;
+  }
+  const dest = signSaveDir.value || (await chooseSignDir());
+  if (!dest) {
+    app.status = "先选择保存位置";
+    return;
+  }
+  await run(async () => {
+    const result = await copyNumberedImages(
+      queued.map((item, index) => ({
+        path: item.path,
+        sourcePath: item.sourcePath || item.path,
+        name: numberedName(index, queued.length),
+      })),
+      dest,
+    );
+    const last = numberedName(Math.max(queued.length - 1, 0), queued.length);
+    app.status = result.moved
+      ? `已把 ${result.moved} 张签名图保存到 ${dest}，从 ${numberedName(0, queued.length)}.png 到 ${last}.png`
       : "这些图片已经在所选位置";
   });
 }
@@ -1551,6 +2138,30 @@ async function saveMosaicDirs() {
 }
 
 const reviewOn = ref(false);
+const previewTitle = computed(() => {
+  if (reviewOn.value && store.tab === "mosaic") return "人工审核 · 补漏或擦掉多打的";
+  if (store.tab === "restore") return "伪装图 · 要原文件";
+  if (store.tab === "meta") return "已去元数据的预览";
+  if (store.tab === "noise") return "加杂色后的预览";
+  if (store.tab === "sign") return "在图上拖动签名";
+  return "当前图片";
+});
+const previewEmpty = computed(() => {
+  if (store.tab === "restore") return "拖进来或 Ctrl+V 的必须是伪装 PNG 文件";
+  if (store.tab === "mosaic") return "可以一次放进多张，或选整个文件夹。打码后先审核，再保存到目录。";
+  if (store.tab === "noise") return "放进图片后点添加杂色。可以一次放多张，或选整个文件夹，Ctrl+V 也能贴图。";
+  if (store.tab === "sign") return "放进图片后，写艺术字或选一张 PNG，拖到要签名的位置。";
+  return "Ctrl+V 可以贴图。生成图放进来会清掉提示词和透明通道隐写";
+});
+const previewPathLabel = computed(() => {
+  const file = previewFile.value;
+  if (!file) return "";
+  if (store.tab === "sign" && file.signed) {
+    const index = Math.min(metaActive.value, Math.max(extra.value.length - 1, 0));
+    return `已签名。保存到位置后按顺序写成 ${numberedName(index, extra.value.length)}.png`;
+  }
+  return file.path;
+});
 const brushMode = ref<"add" | "erase">("add");
 const brushShape = ref<"round" | "square">("round");
 const brushRadius = ref(36);
@@ -1853,6 +2464,10 @@ function moveBrushCursor(ev: { clientX: number; clientY: number }) {
 }
 
 function onReviewWheel(ev: WheelEvent) {
+  if (store.tab === "sign") {
+    signScale.value = clampSignScale(signKind.value, signScale.value * (ev.deltaY < 0 ? 1.06 : 1 / 1.06));
+    return;
+  }
   if (!reviewOn.value || store.tab !== "mosaic") return;
   ev.preventDefault();
   const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
@@ -2003,15 +2618,22 @@ function onReviewKey(ev: KeyboardEvent) {
 
 let timer = 0;
 let lastTick = 0;
+function onWindowResize() {
+  fitReviewCanvas();
+  fontMenu.value = false;
+  if (store.tab === "sign") void paintSignPreview();
+}
+
 onMounted(() => {
   void restoreQueue();
+  void bootSigns();
   window.addEventListener("pagehide", flushQueue);
   window.addEventListener("paste", onPaste);
   window.addEventListener("copy", onCopyShortcut);
   window.addEventListener("pointerdown", onWebpMenuAway);
   window.addEventListener("keydown", onReviewKey);
   window.addEventListener("keydown", onWebpMenuKey);
-  window.addEventListener("resize", fitReviewCanvas);
+  window.addEventListener("resize", onWindowResize);
   timer = window.setInterval(() => {
     const item = selected.value;
     if (!item || item.frames.length < 2) return;
@@ -2029,7 +2651,7 @@ onUnmounted(() => {
   window.removeEventListener("pointerdown", onWebpMenuAway);
   window.removeEventListener("keydown", onReviewKey);
   window.removeEventListener("keydown", onWebpMenuKey);
-  window.removeEventListener("resize", fitReviewCanvas);
+  window.removeEventListener("resize", onWindowResize);
   window.clearInterval(timer);
 });
 </script>
@@ -2223,10 +2845,10 @@ onUnmounted(() => {
       <div class="toolbar">
         <button type="button" @click="fromPicker(store.tab)">选图片</button>
         <label class="file">本地文件<input type="file" accept="image/*" multiple @change="fromFiles(($event.target as HTMLInputElement).files, store.tab)" /></label>
-        <button v-if="store.tab === 'mosaic' || store.tab === 'noise'" type="button" :disabled="busy" @click="fromMosaicFolder">选文件夹</button>
+        <button v-if="keepsQueue(store.tab)" type="button" :disabled="busy" @click="fromMosaicFolder">选文件夹</button>
         <button v-if="isImageQueue(store.tab)" type="button" :disabled="extra.length < 2" @click="reverseExtra">倒序</button>
         <button v-if="isImageQueue(store.tab)" type="button" :disabled="!extra.length" @click="deleteCurrent">删除当前</button>
-        <button v-if="store.tab === 'mosaic' || store.tab === 'noise'" type="button" :disabled="!extra.length" @click="clearExtra">清空</button>
+        <button v-if="keepsQueue(store.tab)" type="button" :disabled="!extra.length" @click="clearExtra">清空</button>
         <span class="spacer" />
         <button v-if="store.tab === 'restore'" type="button" class="primary" :disabled="busy" @click="restore">
           {{ extra.length > 1 ? `还原全部 ${extra.length}` : "还原当前" }}
@@ -2262,6 +2884,13 @@ onUnmounted(() => {
             {{ reviewOn ? "退出审核" : "人工审核" }}
           </button>
         </template>
+        <template v-if="store.tab === 'sign'">
+          <button type="button" :disabled="busy" @click="chooseSignDir">保存位置</button>
+          <span class="save-dir" :title="signSaveDir">{{ signSaveDir ? signSaveLabel : "未选择" }}</span>
+          <button type="button" :disabled="busy || !extra.some((item) => item.signed && item.path)" @click="saveSigned">保存到此位置</button>
+          <button type="button" class="primary" :disabled="busy || !extra.length" @click="applySign(false)">给当前图签名</button>
+          <button v-if="extra.length > 1" type="button" :disabled="busy" @click="applySign(true)">给全部 {{ extra.length }} 张签名</button>
+        </template>
       </div>
       <div v-if="store.tab === 'noise'" class="censor">
         <label>强度 <input v-model.number="grainAmount" type="number" min="1" max="80" /></label>
@@ -2269,6 +2898,63 @@ onUnmounted(() => {
         <button type="button" :class="{ on: grainColor }" @click="grainColor = true">彩色杂色</button>
         <button type="button" :class="{ on: !grainColor }" @click="grainColor = false">单色噪点</button>
         <span class="hint">彩色会分别扰动红、绿、蓝，单色只改明暗。强度 1 很轻，18 左右能看出来，80 很重。颗粒 1 是细点，数字越大颗粒越粗。再点一次按原图重加，不会叠两层。加完可以放进清除元数据或打码，后面用的是这张杂色图。</span>
+      </div>
+      <div v-if="store.tab === 'sign'" class="censor sign-bar">
+        <button type="button" :class="{ on: signKind === 'text' }" @click="pickSignKind('text')">艺术字</button>
+        <button type="button" :class="{ on: signKind === 'png' }" @click="pickSignKind('png')">PNG 图片</button>
+        <template v-if="signKind === 'text'">
+          <input v-model="signText" class="sign-text" placeholder="要写的签名" />
+          <div class="font-pick">
+            <button ref="fontButton" type="button" class="font-current" @click.stop="toggleFontMenu">
+              <strong :style="{ fontFamily: fontFamilyCss(signFont) }">{{ fontSample(currentSignFont) }}</strong>
+              <small>{{ currentSignFont?.label || "字体" }}</small>
+            </button>
+            <div v-if="fontMenu" class="font-menu" :style="fontMenuBox" @click.stop>
+              <section v-for="group in fontGroups" :key="group.label">
+                <b>{{ group.label }}</b>
+                <button
+                  v-for="font in group.fonts"
+                  :key="`${font.id}:${fontTick}`"
+                  type="button"
+                  :class="{ on: font.family === signFont }"
+                  @click="chooseFont(font)"
+                >
+                  <em :style="{ fontFamily: fontFamilyCss(font.family) }">{{ fontSample(font) }}</em>
+                  <small>{{ font.label }}{{ fontCoversLatinOnly(font) ? " · 仅英文" : "" }}</small>
+                </button>
+              </section>
+            </div>
+          </div>
+          <label class="file">上传字体<input type="file" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf" @change="onSignFontFile" /></label>
+          <button v-if="signFont.startsWith('nai-sign-')" type="button" @click="removeCurrentFont">去掉这款字体</button>
+          <label class="color">颜色 <input v-model="signColor" type="color" /></label>
+          <button type="button" :class="{ on: signStroke }" @click="signStroke = !signStroke">描边</button>
+        </template>
+        <template v-else>
+          <label class="file">选择 PNG<input type="file" accept="image/png,image/*" @change="onSignPng" /></label>
+          <span v-if="signPngName">{{ signPngName }}</span>
+        </template>
+        <label>{{ signKind === 'png' ? '宽度' : '字号' }}
+          <input v-model.number="signScale" type="range" :min="signKind === 'png' ? 0.06 : 0.025" :max="signKind === 'png' ? 0.85 : 0.36" step="0.005" />
+        </label>
+        <label>不透明度
+          <input v-model.number="signOpacity" type="range" min="0.15" max="1" step="0.01" />
+        </label>
+        <input v-model="signName" class="name" placeholder="签名名称" />
+        <button type="button" @click="saveSignToLibrary">{{ signEditingId ? "更新这条" : "存入签名库" }}</button>
+        <button v-if="signEditingId" type="button" @click="forkSign">另存为新的</button>
+        <div class="sign-lib">
+          <div v-for="item in signLibrary" :key="item.id" class="sign-chip" :class="{ on: item.id === signEditingId }">
+            <button type="button" class="pick" :title="item.name" @click="useSign(item)">
+              <img v-if="item.kind === 'png' && item.image" :src="item.image" alt="" />
+              <span :style="item.kind === 'text' ? { fontFamily: item.font, color: item.color } : undefined">{{ item.name }}</span>
+            </button>
+            <button type="button" class="x" title="从签名库去掉" @click="removeSign(item.id)">×</button>
+          </div>
+          <span v-if="!signLibrary.length" class="sign-empty">签名库还是空的。写好字或放进 PNG，点存入签名库，下次从这里拿。</span>
+        </div>
+        <span v-if="latinOnChinese" class="hint">现在写的是汉字，英文签名体里没有这些字，换来换去都会是同一种中文。打开字体，用「中文艺术」里的预览选一款。</span>
+        <span class="hint">点字体后，每一行都用你正在写的字展示这款字体。中文艺术字能直接写汉字。英文签名体只含拉丁字母，写中文时不会变。在图上按住拖动改位置，滚轮改大小。也可以再上传 ttf、otf。摸鱼模式打开时，大图和缩略图要点一下才显示。再点签名会按原图重画，不会叠两层。</span>
       </div>
       <div v-if="store.tab === 'mosaic'" class="censor">
         <span>部位</span>
@@ -2334,8 +3020,8 @@ onUnmounted(() => {
       </div>
       <div class="stage" :class="{ single: store.tab !== 'restore' }">
         <article class="pane">
-          <b>{{ reviewOn && store.tab === "mosaic" ? "人工审核 · 补漏或擦掉多打的" : store.tab === "restore" ? "伪装图 · 要原文件" : store.tab === "meta" ? "已去元数据的预览" : store.tab === "noise" ? "加杂色后的预览" : "当前图片" }}</b>
-          <div class="view" @wheel.prevent="onReviewWheel" @contextmenu.prevent>
+          <b>{{ previewTitle }}</b>
+          <div class="view" @click="onQueueViewClick" @wheel.prevent="onReviewWheel" @contextmenu.prevent>
             <canvas
               v-show="reviewOn && store.tab === 'mosaic'"
               ref="reviewCanvas"
@@ -2346,8 +3032,18 @@ onUnmounted(() => {
               @pointercancel="onBrushUp"
               @pointerleave="brushCursor.show = false"
             />
-            <img v-if="previewFile && !(reviewOn && store.tab === 'mosaic')" :src="previewFile.dataUrl" alt="" />
-            <p v-else-if="!(reviewOn && store.tab === 'mosaic')">{{ store.tab === "restore" ? "拖进来或 Ctrl+V 的必须是伪装 PNG 文件" : store.tab === "mosaic" ? "可以一次放进多张，或选整个文件夹。打码后先审核，再保存到目录。" : store.tab === "noise" ? "放进图片后点添加杂色。可以一次放多张，或选整个文件夹，Ctrl+V 也能贴图。" : "Ctrl+V 可以贴图。生成图放进来会清掉提示词和透明通道隐写" }}</p>
+            <canvas
+              v-show="store.tab === 'sign' && previewFile && !queueHeld(previewFile.id, 'view')"
+              ref="signCanvas"
+              class="sign-canvas"
+              @pointerdown="onSignDown"
+              @pointermove="onSignMove"
+              @pointerup="onSignUp"
+              @pointercancel="onSignUp"
+            />
+            <img v-if="previewFile && !(reviewOn && store.tab === 'mosaic') && store.tab !== 'sign' && !queueHeld(previewFile.id, 'view')" :src="previewFile.dataUrl" alt="" />
+            <p v-else-if="queueHeld(previewFile?.id, 'view')">显示</p>
+            <p v-else-if="!(reviewOn && store.tab === 'mosaic') && !(store.tab === 'sign' && previewFile)">{{ previewEmpty }}</p>
           </div>
         </article>
         <article v-if="store.tab === 'restore' && extra.length > 1" class="pane">
@@ -2357,7 +3053,7 @@ onUnmounted(() => {
       </div>
         </article>
       </div>
-      <p v-if="isImageQueue(store.tab) && extra.length" class="path">单击选中当前图，按住 Ctrl 加选，按住 Shift 连选。拖已选的缩略图一起调整顺序。{{ store.tab === "mosaic" ? "没有需要打码的图片也会按这个顺序保存。" : store.tab === "noise" ? `添加杂色和保存按这个顺序命名，例如 ${numberedName(0, extra.length)}.png。` : `清除和保存按这个顺序命名，例如 ${numberedName(0, extra.length)}.png。` }}</p>
+      <p v-if="isImageQueue(store.tab) && extra.length" class="path">单击选中当前图，按住 Ctrl 加选，按住 Shift 连选。拖已选的缩略图一起调整顺序。{{ store.tab === "mosaic" ? "没有需要打码的图片也会按这个顺序保存。" : store.tab === "noise" ? `添加杂色和保存按这个顺序命名，例如 ${numberedName(0, extra.length)}.png。` : store.tab === "sign" ? `签名和保存按这个顺序命名，例如 ${numberedName(0, extra.length)}.png。` : `清除和保存按这个顺序命名，例如 ${numberedName(0, extra.length)}.png。` }}</p>
       <div v-if="isImageQueue(store.tab) ? extra.length : extra.length > 1" ref="metaQueue" class="queue" :class="{ sorting: dragFrom >= 0 }">
         <button
           v-for="(file, i) in extra"
@@ -2371,11 +3067,12 @@ onUnmounted(() => {
           @pointerup="queueCanSort() && onMetaPointerUp($event)"
           @pointercancel="queueCanSort() && onMetaPointerUp($event)"
         >
-          <img :src="file.dataUrl" alt="" draggable="false" />
+          <img v-if="!queueHeld(file.id, 'shot')" :src="file.dataUrl" alt="" draggable="false" />
+          <span v-else class="hold">显示</span>
           <i>{{ queueCanSort() ? numberedName(i, extra.length) : i + 1 }}</i>
         </button>
       </div>
-      <p v-if="previewFile" class="path">{{ previewFile.path }}</p>
+      <p v-if="previewFile" class="path">{{ previewPathLabel }}</p>
     </template>
     <div
       v-if="brushCursor.show && reviewOn"
@@ -2678,4 +3375,133 @@ input[type="text"], input:not([type]), .grow, .name {
   border-radius: 6px;
   padding: 4px 6px;
 }
+.sign-canvas {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 2;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+.sign-canvas:active { cursor: grabbing; }
+.sign-text { width: 180px; }
+.font-pick { position: relative; }
+.font-current {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 148px;
+  max-width: 240px;
+  padding: 4px 10px 5px;
+  background: #16182d;
+  border-radius: 8px;
+  color: #fff;
+  text-align: left;
+}
+.font-current strong {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1.15;
+}
+.font-current small,
+.font-menu small {
+  color: rgba(255,255,255,0.45);
+  font-size: 11px;
+  line-height: 1.2;
+}
+.font-menu {
+  position: fixed;
+  z-index: 50;
+  max-height: min(420px, calc(100vh - 24px));
+  overflow: auto;
+  padding: 8px;
+  background: #191b31;
+  border: 1px solid #2c3054;
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+.font-menu section { display: grid; gap: 2px; margin-bottom: 8px; }
+.font-menu b {
+  padding: 4px 8px 2px;
+  color: #f5f3c2;
+  font-size: 11px;
+  font-weight: 600;
+}
+.font-menu button {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 8px;
+  background: transparent;
+  color: #fff;
+  text-align: left;
+  border-radius: 6px;
+}
+.font-menu button:hover,
+.font-menu button.on { background: #242848; }
+.font-menu em {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-style: normal;
+  font-size: 24px;
+  line-height: 1.2;
+}
+.font-menu small { flex: none; }
+.sign-bar input[type="range"] { width: 110px; margin-left: 6px; accent-color: var(--heading); }
+.sign-lib {
+  flex: 1 0 100%;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-top: 2px;
+}
+.sign-chip {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  max-width: 190px;
+  height: 36px;
+  padding-right: 18px;
+  border-radius: 8px;
+  background: #16182d;
+}
+.sign-chip.on { outline: 2px solid var(--heading); }
+.sign-chip .pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 160px;
+  height: 36px;
+  padding: 0 8px;
+  background: transparent;
+  overflow: hidden;
+}
+.sign-chip .pick span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sign-chip img { width: 26px; height: 26px; object-fit: contain; flex: none; }
+.sign-chip .x {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 18px;
+  height: 36px;
+  padding: 0;
+  background: transparent;
+  color: rgba(255,255,255,0.72);
+}
+.sign-empty { color: rgba(255,255,255,0.45); font-size: 12px; padding: 8px 0; }
 </style>

@@ -126,8 +126,7 @@ function setI2iTab(tab: "i2i" | "inpaint") {
       return;
     }
     if (!store.i2iImage) store.useImageAs("i2i", store.currentSourceImage());
-    store.paintMode = true;
-    if (!store.inpaintMask) store.startInpaint();
+    store.startInpaint();
     return;
   }
   store.paintMode = false;

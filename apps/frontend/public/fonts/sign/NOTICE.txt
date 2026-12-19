@@ -1,0 +1,2 @@
+These files are Latin subsets and Chinese-simplified subsets of SIL Open Font License 1.1 fonts from Google Fonts.
+OFL.txt is the license. The fonts are not sold separately.

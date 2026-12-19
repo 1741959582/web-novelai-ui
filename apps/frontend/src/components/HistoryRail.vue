@@ -47,6 +47,7 @@ const sendTargets: { id: ApngTab; label: string }[] = [
   { id: "meta", label: "清除元数据" },
   { id: "mosaic", label: "打马赛克" },
   { id: "noise", label: "添加杂色" },
+  { id: "sign", label: "加签名" },
 ];
 
 const items = computed(() => store.visibleHistory());
