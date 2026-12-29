@@ -17,6 +17,7 @@ mod tavern;
 mod update;
 mod video;
 mod wd_tagger;
+mod workspace;
 
 pub fn run() {
     tauri::Builder::default()
@@ -55,6 +56,8 @@ pub fn run() {
             store::session_load,
             store::session_delete,
             store::session_new,
+            workspace::workspace_save,
+            workspace::workspace_load,
             nai::token_verify,
             nai::account_refresh,
             nai::fetch_remote_image,

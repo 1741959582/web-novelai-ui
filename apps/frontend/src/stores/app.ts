@@ -1,5 +1,5 @@
 import { acceptHMRUpdate, defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   accountGet,
@@ -25,6 +25,8 @@ import {
   sessionNew,
   sessionsList,
   sessionUpsert,
+  workspaceLoad,
+  workspaceSave,
   fetchRemoteImage,
   inspectImage,
   settingsGet,
@@ -48,6 +50,7 @@ import {
   newCharacter,
   newInsetReference,
   newPreciseReference,
+  normalizePreciseType,
   isV5,
   newVibeImage,
   supportsNAIPreciseReference,
@@ -163,6 +166,13 @@ export const useAppStore = defineStore("app", () => {
   let genTick: number | undefined;
   let genStartedAt = 0;
   let lastProgressAt = 0;
+  let workspaceReady = false;
+  let workspaceTimer: number | undefined;
+  let workspaceSaving = false;
+  let workspaceAgain = false;
+  const savedPreciseImages = new Map<string, string>();
+  const savedVibeImages = new Map<string, string>();
+  let savedI2iImage = "";
 
   const hasToken = computed(() => account.value.hasToken || settings.value.token === "configured");
   const customPositions = computed(() => positionCustom.value || characters.value.some((c) => c.useCoords));
@@ -174,9 +184,11 @@ export const useAppStore = defineStore("app", () => {
       history.value = await historyList();
       historyGroups.value = await historyGroupsList();
       sessions.value = await sessionsList();
+      const restored = await restoreWorkspace();
       ready.value = true;
-      showSessionDialog.value = settings.value.hasOnboarded && sessions.value.length > 0;
+      showSessionDialog.value = !restored && settings.value.hasOnboarded && sessions.value.length > 0;
       status.value = hasToken.value ? "API 已配置" : "请先在设置中填写 Token";
+      startWorkspaceWatch();
       void loadAppVersion();
       void checkForAppUpdate();
       unlistenProgress = await listen<{
@@ -470,8 +482,8 @@ export const useAppStore = defineStore("app", () => {
     for (const item of items) {
       try {
         await setHistoryItemGroup(item.id, gid);
-      } catch {
-        /* keep the image visible even if filing it fails */
+      } catch (error) {
+        status.value = error instanceof Error ? error.message : "放进分组文件夹失败";
       }
     }
     return syncedHistory(items);
@@ -747,6 +759,7 @@ export const useAppStore = defineStore("app", () => {
     });
     currentSessionId.value = rec.id;
     sessions.value = await sessionsList();
+    await saveWorkspace();
   }
 
   async function loadSession(id: string) {
@@ -772,6 +785,7 @@ export const useAppStore = defineStore("app", () => {
     }
     showSessionDialog.value = false;
     status.value = `已载入本地会话 · ${rec.imageCount} 张`;
+    await saveWorkspace();
   }
 
   async function removeSession(id: string) {
@@ -785,6 +799,146 @@ export const useAppStore = defineStore("app", () => {
     currentSessionId.value = "";
     showSessionDialog.value = false;
     status.value = "已开始新会话";
+  }
+
+  function workspacePayload() {
+    return {
+      params: { ...params.value },
+      characters: characters.value.map((item) => ({ ...item })),
+      currentSessionId: currentSessionId.value,
+      i2iStrength: i2iStrength.value,
+      i2iNoise: i2iNoise.value,
+      batchCount: batchCount.value,
+      normalizeVibe: normalizeVibe.value,
+      positionCustom: positionCustom.value,
+      i2iImage: savedI2iImage && savedI2iImage === i2iImage.value ? "" : i2iImage.value,
+      i2iUnchanged: Boolean(i2iImage.value) && savedI2iImage === i2iImage.value,
+      preciseReferences: preciseReferences.value.map((item) => ({
+        id: item.id,
+        previewUrl: savedPreciseImages.get(item.id) === item.previewUrl ? "" : item.previewUrl,
+        type: item.type,
+        strength: item.strength,
+        fidelity: item.fidelity,
+        enabled: item.enabled,
+      })),
+      vibeImages: vibeImages.value.map((item) => ({
+        id: item.id,
+        previewUrl: savedVibeImages.get(item.id) === item.previewUrl ? "" : item.previewUrl,
+        infoExtracted: item.infoExtracted,
+        strength: item.strength,
+        enabled: item.enabled,
+        name: item.name,
+      })),
+    };
+  }
+
+  function rememberSavedImages() {
+    savedPreciseImages.clear();
+    for (const item of preciseReferences.value) savedPreciseImages.set(item.id, item.previewUrl);
+    savedVibeImages.clear();
+    for (const item of vibeImages.value) savedVibeImages.set(item.id, item.previewUrl);
+    savedI2iImage = i2iImage.value;
+  }
+
+  async function saveWorkspace() {
+    if (!workspaceReady) return;
+    if (workspaceSaving) {
+      workspaceAgain = true;
+      return;
+    }
+    workspaceSaving = true;
+    try {
+      await workspaceSave(workspacePayload());
+      rememberSavedImages();
+    } catch {
+      /* 工作区保存失败时不打断当前操作 */
+    } finally {
+      workspaceSaving = false;
+      if (workspaceAgain) {
+        workspaceAgain = false;
+        scheduleWorkspaceSave();
+      }
+    }
+  }
+
+  function scheduleWorkspaceSave() {
+    if (!workspaceReady) return;
+    if (workspaceTimer) window.clearTimeout(workspaceTimer);
+    workspaceTimer = window.setTimeout(() => {
+      workspaceTimer = undefined;
+      void saveWorkspace();
+    }, 700);
+  }
+
+  async function restoreWorkspace() {
+    try {
+      const snap = await workspaceLoad();
+      if (!snap) return false;
+      if (snap.params && typeof snap.params === "object" && !Array.isArray(snap.params)) {
+        params.value = { ...DEFAULT_PARAMS, ...snap.params };
+      }
+      if (Array.isArray(snap.characters) && snap.characters.length) {
+        characters.value = snap.characters.map((item) => ({ ...newCharacter(), ...item }));
+      }
+      positionCustom.value = Boolean(snap.positionCustom) || characters.value.some((item) => item.useCoords);
+      i2iStrength.value = snap.i2iStrength || 0.7;
+      i2iNoise.value = snap.i2iNoise || 0;
+      batchCount.value = Math.min(4, Math.max(1, snap.batchCount || 1));
+      normalizeVibe.value = snap.normalizeVibe !== false;
+      i2iImage.value = snap.i2iImage || "";
+      preciseReferences.value = (snap.preciseReferences || [])
+        .filter((item) => item.previewUrl)
+        .map((item) => ({
+          id: item.id || crypto.randomUUID(),
+          previewUrl: item.previewUrl,
+          base64: stripDataUrl(item.previewUrl),
+          type: normalizePreciseType(item.type),
+          strength: item.strength,
+          fidelity: item.fidelity,
+          enabled: item.enabled !== false,
+        }));
+      vibeImages.value = (snap.vibeImages || [])
+        .filter((item) => item.previewUrl)
+        .map((item) => ({
+          id: item.id || crypto.randomUUID(),
+          previewUrl: item.previewUrl,
+          base64: stripDataUrl(item.previewUrl),
+          infoExtracted: item.infoExtracted,
+          strength: item.strength,
+          enabled: item.enabled !== false,
+          name: item.name,
+        }));
+      if (snap.currentSessionId) currentSessionId.value = snap.currentSessionId;
+      rememberSavedImages();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function startWorkspaceWatch() {
+    workspaceReady = true;
+    watch(
+      [
+        params,
+        characters,
+        preciseReferences,
+        vibeImages,
+        i2iImage,
+        i2iStrength,
+        i2iNoise,
+        batchCount,
+        normalizeVibe,
+        positionCustom,
+        currentSessionId,
+      ],
+      () => scheduleWorkspaceSave(),
+      { deep: true },
+    );
+    window.addEventListener("pagehide", () => {
+      void saveWorkspace();
+    });
+    void saveWorkspace();
   }
 
   function updateInset(patch: Partial<InsetReference>) {
@@ -981,6 +1135,7 @@ export const useAppStore = defineStore("app", () => {
         const saved = await assignSelectedGroup(res.items);
         if (saved[0]) await showHistory(saved[0]);
         await persistSession(saved);
+        history.value = await historyList();
         if (params.value.seedMode === "fixed") {
           params.value.seed = res.actualSeed + 1;
         }
@@ -1054,6 +1209,7 @@ export const useAppStore = defineStore("app", () => {
     const saved = await assignSelectedGroup(res.items);
     if (saved[0]) await showHistory(saved[0]);
     await persistSession(saved);
+    history.value = await historyList();
   }
 
   async function enhanceCurrent(opts?: { strength?: number; noise?: number; scale?: number }) {

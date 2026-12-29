@@ -1,11 +1,42 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
+
+static PERSIST_MUTEX: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static PERSIST_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct PersistGuard {
+    _guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for PersistGuard {
+    fn drop(&mut self) {
+        PERSIST_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn lock_persist() -> PersistGuard {
+    let depth = PERSIST_DEPTH.with(|depth| depth.get());
+    if depth > 0 {
+        PERSIST_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        return PersistGuard { _guard: None };
+    }
+    let guard = PERSIST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    PERSIST_DEPTH.with(|depth| depth.set(1));
+    PersistGuard { _guard: Some(guard) }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -278,6 +309,7 @@ fn save_file(data: &PersistFile) -> Result<(), String> {
 }
 
 pub fn load_settings() -> AppSettings {
+    let _persist = lock_persist();
     let mut data = load_file();
     if !data.settings.has_onboarded
         && (!data.settings.token.is_empty() || data.account.has_token || !data.history.is_empty())
@@ -289,6 +321,7 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(mut next: AppSettings) -> Result<AppSettings, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     next.token = keep_secret(&next.token, &data.settings.token);
     next.huggingface_token = keep_secret(&next.huggingface_token, &data.settings.huggingface_token);
@@ -344,6 +377,7 @@ pub fn get_token() -> String {
 }
 
 pub fn set_token(token: String) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     data.settings.token = token;
     data.account.has_token = true;
@@ -351,6 +385,7 @@ pub fn set_token(token: String) -> Result<(), String> {
 }
 
 pub fn set_account(account: AccountSummary) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     data.account = account;
     save_file(&data)
@@ -384,6 +419,7 @@ pub fn default_output_dir() -> PathBuf {
 }
 
 pub fn add_history(item: HistoryItem) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     data.history.insert(0, item);
     if data.history.len() > 500 {
@@ -393,10 +429,16 @@ pub fn add_history(item: HistoryItem) -> Result<(), String> {
 }
 
 pub fn list_history() -> Vec<HistoryItem> {
-    load_file().history
+    let _persist = lock_persist();
+    let mut data = load_file();
+    if repair_history_files(&mut data) {
+        let _ = save_file(&data);
+    }
+    data.history
 }
 
 pub fn delete_history(id: &str) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     if let Some(item) = data.history.iter().find(|h| h.id == id) {
         let path = PathBuf::from(&item.path);
@@ -477,6 +519,7 @@ fn same_history_path(stored: &str, path: &Path) -> bool {
 }
 
 fn import_folder_metadata(dir: &Path, group_id: &str) -> Result<HistoryFolderImport, String> {
+    let _persist = lock_persist();
     let mut files = Vec::new();
     collect_pngs(dir, &mut files, 0);
     files.sort_by(|a, b| {
@@ -701,6 +744,184 @@ fn move_history_path(data: &mut PersistFile, path: &str, dest_dir: &Path) -> Res
     Ok(changed)
 }
 
+fn locate_image_file(data: &PersistFile, stored: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(stored);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let name = direct.file_name()?;
+    let root = default_output_dir().join(name);
+    if root.is_file() {
+        return Some(root);
+    }
+    for group in &data.history_groups {
+        let candidate = group_folder(&group.name).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn group_id_for_file(data: &PersistFile, path: &Path) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return String::new();
+    };
+    for group in &data.history_groups {
+        if group_folder(&group.name)
+            .canonicalize()
+            .ok()
+            .is_some_and(|folder| folder == parent)
+        {
+            return group.id.clone();
+        }
+    }
+    String::new()
+}
+
+fn history_kind_from_report(report: &crate::png_meta::MetadataReport) -> String {
+    let img2img = report.entries.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("Comment")
+            && (value.contains("Img2ImgRequest") || value.contains("InfillingRequest"))
+    });
+    if img2img {
+        "i2i".into()
+    } else if report.kind.is_empty() {
+        "import".into()
+    } else {
+        report.kind.clone()
+    }
+}
+
+fn history_tracks_file(data: &PersistFile, id: &str, file: &Path) -> bool {
+    data.history.iter().any(|item| {
+        item.id == id
+            || same_history_path(&item.path, file)
+            || (Path::new(&item.path).file_name() == file.file_name()
+                && Path::new(&item.path).is_file())
+    })
+}
+
+fn restored_history_item(id: &str, path: &Path, session_id: &str, group_id: String) -> HistoryItem {
+    let bytes = fs::read(path).unwrap_or_default();
+    let report = crate::png_meta::inspect_bytes(&bytes).ok();
+    let (width, height) = report
+        .as_ref()
+        .and_then(|report| match (report.width, report.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        })
+        .or_else(|| png_pixel_size(&bytes))
+        .unwrap_or((0, 0));
+    let created_at = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(|time| chrono::DateTime::<chrono::Local>::from(time).to_rfc3339())
+        .unwrap_or_else(|| chrono::Local::now().to_rfc3339());
+    HistoryItem {
+        id: id.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        created_at,
+        model: report
+            .as_ref()
+            .map(|report| report.model.clone())
+            .unwrap_or_default(),
+        prompt: report
+            .as_ref()
+            .map(|report| report.prompt.clone())
+            .unwrap_or_default(),
+        negative_prompt: report
+            .as_ref()
+            .map(|report| report.negative.clone())
+            .unwrap_or_default(),
+        seed: report.as_ref().and_then(|report| report.seed).unwrap_or(0),
+        width,
+        height,
+        steps: report.as_ref().and_then(|report| report.steps).unwrap_or(0),
+        sampler: report
+            .as_ref()
+            .map(|report| report.sampler.clone())
+            .unwrap_or_default(),
+        kind: report
+            .as_ref()
+            .map(history_kind_from_report)
+            .unwrap_or_else(|| "import".into()),
+        session_id: session_id.to_string(),
+        group_id,
+    }
+}
+
+fn repair_history_files(data: &mut PersistFile) -> bool {
+    let mut changed = false;
+    let snapshot: Vec<(usize, String)> = data
+        .history
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (index, item.path.clone()))
+        .collect();
+    for (index, path) in snapshot {
+        if Path::new(&path).is_file() {
+            continue;
+        }
+        let Some(found) = locate_image_file(data, &path) else {
+            continue;
+        };
+        let next = found.to_string_lossy().into_owned();
+        let group_id = group_id_for_file(data, &found);
+        if let Some(item) = data.history.get_mut(index) {
+            item.path = next;
+            if !group_id.is_empty() {
+                item.group_id = group_id;
+            }
+            changed = true;
+        }
+    }
+
+    let mut restored = Vec::new();
+    let sessions = data.sessions.clone();
+    for session in sessions {
+        for (index, id) in session.image_ids.iter().enumerate() {
+            if id.trim().is_empty() || data.history.iter().any(|item| item.id == *id) {
+                continue;
+            }
+            let stored = session
+                .image_paths
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
+            if stored.is_empty() {
+                continue;
+            }
+            let Some(found) = locate_image_file(data, &stored) else {
+                continue;
+            };
+            if history_tracks_file(data, id, &found)
+                || restored.iter().any(|item: &HistoryItem| same_history_path(&item.path, &found))
+            {
+                continue;
+            }
+            let group_id = group_id_for_file(data, &found);
+            restored.push(restored_history_item(id, &found, &session.id, group_id));
+        }
+    }
+    if !restored.is_empty() {
+        for item in restored {
+            let pos = data
+                .history
+                .iter()
+                .position(|existing| existing.created_at < item.created_at)
+                .unwrap_or(data.history.len());
+            data.history.insert(pos, item);
+        }
+        data.history.truncate(500);
+        changed = true;
+    }
+    changed
+}
+
 #[tauri::command]
 pub fn settings_get() -> AppSettings {
     public_settings(load_settings())
@@ -719,6 +940,7 @@ pub fn history_list() -> Vec<HistoryItem> {
 /// 按传入的 id 顺序重排这些条目，其它条目留在原来的位置。
 #[tauri::command]
 pub fn history_reorder(ids: Vec<String>) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     let mut queued = Vec::new();
     for id in &ids {
@@ -776,6 +998,7 @@ pub fn history_groups_list() -> Vec<HistoryGroup> {
 
 #[tauri::command]
 pub fn history_group_create(name: String) -> Result<HistoryGroup, String> {
+    let _persist = lock_persist();
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("分组名不能为空".into());
@@ -800,6 +1023,7 @@ pub fn history_group_create(name: String) -> Result<HistoryGroup, String> {
 
 #[tauri::command]
 pub fn history_group_rename(id: String, name: String) -> Result<HistoryGroup, String> {
+    let _persist = lock_persist();
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("分组名不能为空".into());
@@ -866,6 +1090,7 @@ fn rewrite_dir_prefix(data: &mut PersistFile, old_dir: &Path, new_dir: &Path) {
 
 #[tauri::command]
 pub fn history_group_delete(id: String) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     let root = default_output_dir();
     let paths: Vec<String> = data
@@ -890,7 +1115,9 @@ pub fn history_group_delete(id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn history_set_group(id: String, group_id: String) -> Result<HistoryItem, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
+    let repaired = repair_history_files(&mut data);
     if !group_id.is_empty() && !data.history_groups.iter().any(|g| g.id == group_id) {
         return Err("找不到该分组".into());
     }
@@ -900,6 +1127,12 @@ pub fn history_set_group(id: String, group_id: String) -> Result<HistoryItem, St
         .find(|h| h.id == id)
         .map(|h| h.path.clone())
         .ok_or_else(|| "找不到该历史记录".to_string())?;
+    if !Path::new(&path).is_file() {
+        if repaired {
+            let _ = save_file(&data);
+        }
+        return Err("找不到图片文件，无法放进分组文件夹".into());
+    }
     let dest = if group_id.is_empty() {
         default_output_dir()
     } else {
@@ -933,7 +1166,9 @@ pub struct ArrangeGroupsResult {
 
 #[tauri::command]
 pub fn history_arrange_groups() -> Result<ArrangeGroupsResult, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
+    let _ = repair_history_files(&mut data);
     let groups: Vec<(String, String)> = data
         .history_groups
         .iter()
@@ -1321,6 +1556,7 @@ pub fn sessions_list() -> Vec<SessionRecord> {
 
 #[tauri::command]
 pub fn session_upsert(payload: SessionUpsert) -> Result<SessionRecord, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     let now = chrono::Local::now().to_rfc3339();
     let incoming_id = payload
@@ -1385,6 +1621,7 @@ pub fn session_upsert(payload: SessionUpsert) -> Result<SessionRecord, String> {
 
 #[tauri::command]
 pub fn session_load(id: String) -> Result<SessionRecord, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     let rec = data
         .sessions
@@ -1399,6 +1636,7 @@ pub fn session_load(id: String) -> Result<SessionRecord, String> {
 
 #[tauri::command]
 pub fn session_delete(id: String) -> Result<(), String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     data.sessions.retain(|s| s.id != id);
     if data.current_session_id.as_deref() == Some(id.as_str()) {
@@ -1409,6 +1647,7 @@ pub fn session_delete(id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn session_new() -> Result<String, String> {
+    let _persist = lock_persist();
     let mut data = load_file();
     data.current_session_id = None;
     save_file(&data)?;

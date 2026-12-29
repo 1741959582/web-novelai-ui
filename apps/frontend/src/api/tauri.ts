@@ -216,6 +216,47 @@ export function sessionNew() {
   return invoke<string>("session_new");
 }
 
+export interface WorkspacePrecise {
+  id: string;
+  previewUrl: string;
+  type: string;
+  strength: number;
+  fidelity: number;
+  enabled: boolean;
+}
+
+export interface WorkspaceVibe {
+  id: string;
+  previewUrl: string;
+  infoExtracted: number;
+  strength: number;
+  enabled: boolean;
+  name?: string;
+}
+
+export interface WorkspaceSnapshot {
+  params: GenerateParams;
+  characters: CharCaption[];
+  currentSessionId: string;
+  i2iStrength: number;
+  i2iNoise: number;
+  batchCount: number;
+  normalizeVibe: boolean;
+  positionCustom: boolean;
+  i2iImage: string;
+  i2iUnchanged?: boolean;
+  preciseReferences: WorkspacePrecise[];
+  vibeImages: WorkspaceVibe[];
+}
+
+export function workspaceSave(payload: WorkspaceSnapshot) {
+  return invoke<void>("workspace_save", { payload });
+}
+
+export function workspaceLoad() {
+  return invoke<WorkspaceSnapshot | null>("workspace_load");
+}
+
 export function inspectImage(path: string) {
   return invoke<MetadataReport>("inspect_image", { path });
 }
