@@ -2,6 +2,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -408,14 +409,17 @@ pub fn get_account() -> AccountSummary {
     acc
 }
 
-pub fn default_output_dir() -> PathBuf {
-    let settings = load_settings();
+fn output_dir_from(settings: &AppSettings) -> PathBuf {
     if !settings.output_dir.trim().is_empty() {
-        return PathBuf::from(settings.output_dir);
+        return PathBuf::from(settings.output_dir.trim());
     }
     dirs::picture_dir()
         .unwrap_or_else(|| data_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .join("Langbai NovelAI")
+}
+
+pub fn default_output_dir() -> PathBuf {
+    output_dir_from(&load_settings())
 }
 
 pub fn add_history(item: HistoryItem) -> Result<(), String> {
@@ -744,18 +748,18 @@ fn move_history_path(data: &mut PersistFile, path: &str, dest_dir: &Path) -> Res
     Ok(changed)
 }
 
-fn locate_image_file(data: &PersistFile, stored: &str) -> Option<PathBuf> {
+fn locate_image_file(stored: &str, output_dir: &Path, group_folders: &[PathBuf]) -> Option<PathBuf> {
     let direct = PathBuf::from(stored);
     if direct.is_file() {
         return Some(direct);
     }
     let name = direct.file_name()?;
-    let root = default_output_dir().join(name);
+    let root = output_dir.join(name);
     if root.is_file() {
         return Some(root);
     }
-    for group in &data.history_groups {
-        let candidate = group_folder(&group.name).join(name);
+    for folder in group_folders {
+        let candidate = folder.join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -856,6 +860,12 @@ fn restored_history_item(id: &str, path: &Path, session_id: &str, group_id: Stri
 
 fn repair_history_files(data: &mut PersistFile) -> bool {
     let mut changed = false;
+    let output_dir = output_dir_from(&data.settings);
+    let group_folders: Vec<PathBuf> = data
+        .history_groups
+        .iter()
+        .map(|group| output_dir.join(folder_name(&group.name)))
+        .collect();
     let snapshot: Vec<(usize, String)> = data
         .history
         .iter()
@@ -866,7 +876,7 @@ fn repair_history_files(data: &mut PersistFile) -> bool {
         if Path::new(&path).is_file() {
             continue;
         }
-        let Some(found) = locate_image_file(data, &path) else {
+        let Some(found) = locate_image_file(&path, &output_dir, &group_folders) else {
             continue;
         };
         let next = found.to_string_lossy().into_owned();
@@ -880,11 +890,25 @@ fn repair_history_files(data: &mut PersistFile) -> bool {
         }
     }
 
+    // History only keeps the newest 500 images. Session records still list every
+    // image ever saved, so restoring those missing ids would re-read thousands of
+    // files on every launch and then throw them away again.
+    if data.history.len() >= 500 {
+        return changed;
+    }
+
+    let mut known_ids: HashSet<String> = data.history.iter().map(|item| item.id.clone()).collect();
     let mut restored = Vec::new();
     let sessions = data.sessions.clone();
     for session in sessions {
+        if data.history.len() + restored.len() >= 500 {
+            break;
+        }
         for (index, id) in session.image_ids.iter().enumerate() {
-            if id.trim().is_empty() || data.history.iter().any(|item| item.id == *id) {
+            if data.history.len() + restored.len() >= 500 {
+                break;
+            }
+            if id.trim().is_empty() || !known_ids.insert(id.clone()) {
                 continue;
             }
             let stored = session
@@ -895,7 +919,7 @@ fn repair_history_files(data: &mut PersistFile) -> bool {
             if stored.is_empty() {
                 continue;
             }
-            let Some(found) = locate_image_file(data, &stored) else {
+            let Some(found) = locate_image_file(&stored, &output_dir, &group_folders) else {
                 continue;
             };
             if history_tracks_file(data, id, &found)
@@ -933,8 +957,10 @@ pub fn settings_save(settings: AppSettings) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-pub fn history_list() -> Vec<HistoryItem> {
-    list_history()
+pub async fn history_list() -> Vec<HistoryItem> {
+    tauri::async_runtime::spawn_blocking(list_history)
+        .await
+        .unwrap_or_default()
 }
 
 /// 按传入的 id 顺序重排这些条目，其它条目留在原来的位置。

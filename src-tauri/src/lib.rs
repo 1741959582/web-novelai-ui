@@ -25,10 +25,7 @@ pub fn run() {
         .append_invoke_initialization_script(
             r#"if(location.hostname==="tags.novelai.dev"){try{localStorage.setItem("vueuse-color-scheme","\"light\"")}catch(e){}}"#,
         )
-        .setup(|_app| {
-            ruyi::start_on_launch();
-            Ok(())
-        })
+        .setup(|_app| Ok(()))
         .invoke_handler(tauri::generate_handler![
             store::settings_get,
             store::settings_save,

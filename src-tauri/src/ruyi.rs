@@ -36,6 +36,14 @@ fn pick_port() -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
+fn find_ready_port() -> Option<u16> {
+    (DEFAULT_PORT..DEFAULT_PORT + 16).find(|port| http_ready(*port))
+}
+
+fn find_occupied_port() -> Option<u16> {
+    (DEFAULT_PORT..DEFAULT_PORT + 16).find(|port| !port_is_free(*port))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuyiStatus {
@@ -45,12 +53,6 @@ pub struct RuyiStatus {
     pub firefox_ready: bool,
     pub firefox_cached: bool,
     pub message: String,
-}
-
-pub fn start_on_launch() {
-    std::thread::spawn(|| {
-        let _ = ensure_started();
-    });
 }
 
 pub fn stop_if_spawned() {
@@ -228,12 +230,16 @@ fn ensure_firefox_ready() {
 fn ensure_started() -> Result<RuyiStatus, String> {
     let _guard = START_LOCK.lock().map_err(|_| "启动锁不可用".to_string())?;
     ensure_firefox_ready();
-    let owned = SPAWNED
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(|child| child.id()))
-        .is_some();
-    if owned && http_ready(listen_port()) {
+    if http_ready(listen_port()) {
+        return Ok(status_now());
+    }
+    if let Some(port) = find_ready_port() {
+        LISTEN_PORT.store(port, Ordering::Relaxed);
+        return Ok(status_now());
+    }
+    if let Some(port) = find_occupied_port() {
+        LISTEN_PORT.store(port, Ordering::Relaxed);
+        wait_until_ready(port)?;
         return Ok(status_now());
     }
     let port = pick_port();
